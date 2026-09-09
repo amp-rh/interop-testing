@@ -1,0 +1,28 @@
+products:
+  opp:
+    display_name: "OPP (Operator Pipelines)"
+    steps:
+      - name: deploy
+        command: ["/bin/bash", "-c", "if [ -n \"${LP_IO__OPP__TEST_CMD}\" ]; then eval \"${LP_IO__OPP__TEST_CMD}\"; else echo 'OPP not configured — skipping'; exit 66; fi"]
+        timeout: 30m
+      - name: test
+        command: ["/bin/bash", "-c", "if [ -n \"${LP_IO__OPP__TEST_CMD}\" ]; then eval \"${LP_IO__OPP__TEST_CMD}\"; else echo 'OPP not configured — skipping'; exit 66; fi"]
+        timeout: 60m
+  cnv:
+    display_name: "CNV (Container Native Virtualization)"
+    steps:
+      - name: deploy
+        command: ["/bin/bash", "-c", "if [ -n \"${LP_IO__CNV__TEST_CMD}\" ]; then eval \"${LP_IO__CNV__TEST_CMD}\"; else echo 'CNV not configured — skipping'; exit 66; fi"]
+        timeout: 30m
+      - name: test
+        command: ["/bin/bash", "-c", "if [ -n \"${LP_IO__CNV__TEST_CMD}\" ]; then eval \"${LP_IO__CNV__TEST_CMD}\"; else echo 'CNV not configured — skipping'; exit 66; fi"]
+        timeout: 60m
+  acm:
+    display_name: "ACM (Advanced Cluster Management)"
+    steps:
+      - name: deploy
+        command: ["/bin/bash", "-c", "if [ -n \"${LP_IO__ACM__TEST_CMD}\" ]; then eval \"${LP_IO__ACM__TEST_CMD}\"; else echo 'ACM not configured — skipping'; exit 66; fi"]
+        timeout: 30m
+      - name: test
+        command: ["/bin/bash", "-c", "if [ -n \"${LP_IO__ACM__TEST_CMD}\" ]; then eval \"${LP_IO__ACM__TEST_CMD}\"; else echo 'ACM not configured — skipping'; exit 66; fi"]
+        timeout: 60m
