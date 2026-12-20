@@ -2045,8 +2045,17 @@ EOF
           _xtrace_was_on=0
           if [[ "$-" == *x* ]]; then _xtrace_was_on=1; fi
           set +x
+          : > "${_po_err_log}"
           _ck_json=""
-          _ck_json=$(oc get secret "${_cred}" -n "${INTEROP__OPP__QUAY__NAMESPACE}" --request-timeout="$(_left_budget 20)" -o json 2>/dev/null) || _ck_json=""
+          _ck_json_rc=0
+          _ck_json=$(oc get secret "${_cred}" -n "${INTEROP__OPP__QUAY__NAMESPACE}" --request-timeout="$(_left_budget 20)" -o json 2>"${_po_err_log}") || _ck_json_rc=$?
+          if (( _ck_json_rc != 0 )); then
+            if (( _xtrace_was_on )); then set -x; fi
+            _classify "quay-admin-secrets-query-failed" "the ${_cred} Secret's JSON could not be read before the stale-Job decision ($(printf '%s' "$(cat "${_po_err_log}" 2>/dev/null)" | head -1)); the finished Job is left in place"
+            echo "ERROR: ${_class_detail}"
+            _dump_diagnostics
+            exit 1
+          fi
           if [[ -n "${_ck_json}" ]]; then
             _ck_missing=""
             _ck_missing=$(printf '%s' "${_ck_json}" | python3 -c '
