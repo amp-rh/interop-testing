@@ -53,19 +53,31 @@ _opp_cleanup() {
   if (( _cleanup_done )); then return 0; fi
   _cleanup_done=1
   set +x 2>/dev/null
-  # Scrub credentials before copying (admin tokens/passwords never reach the
-  # log by design; this is the backstop).
-  sed -i -E \
-    -e 's/(password|token|secret|key|credential)=[^ ]*/\1=REDACTED/gi' \
-    -e 's/Bearer [A-Za-z0-9._~+\/=-]+/Bearer [REDACTED]/g' \
-    -e 's/password=[^ &]+/password=[REDACTED]/g' \
-    -e 's/token=[^ &]+/token=[REDACTED]/g' \
-    -e 's|://[^:@/]*:[^:@/]*@|://[REDACTED]:[REDACTED]@|g' \
-    "${_xtrace_log}" || true
+  # Scrub credentials into a separate file and publish only that copy: if
+  # the rewrite fails, the unredacted trace is never uploaded, and the save
+  # line is logged only after the copy succeeds.
   if [[ ${_exit_code} -ne 0 && -n "${ARTIFACT_DIR:-}" ]]; then
-    cp "${_xtrace_log}" "${ARTIFACT_DIR}/" || true
-    echo ">>> TRACE: xtrace log saved to artifacts (exit code ${_exit_code})"
+    local _xtrace_redacted="${_xtrace_log}.redacted"
+    if sed -E \
+      -e 's/(password|token|secret|key|credential)=[^ ]*/\1=REDACTED/gi' \
+      -e 's/Bearer [A-Za-z0-9._~+\/=-]+/Bearer [REDACTED]/g' \
+      -e 's/password=[^ &]+/password=[REDACTED]/g' \
+      -e 's/token=[^ &]+/token=[REDACTED]/g' \
+      -e 's|://[^:@/]*:[^:@/]*@|://[REDACTED]:[REDACTED]@|g' \
+      "${_xtrace_log}" > "${_xtrace_redacted}"; then
+      if cp "${_xtrace_redacted}" "${ARTIFACT_DIR}/$(basename "${_xtrace_log}").redacted"; then
+        echo ">>> TRACE: xtrace log saved to artifacts (exit code ${_exit_code})" >&2
+      else
+        echo ">>> TRACE: could not copy the xtrace log to artifacts" >&2
+      fi
+    else
+      echo ">>> TRACE: redaction failed; the trace is NOT published" >&2
+    fi
+    rm -f "${_xtrace_redacted}"
   fi
+  # The raw trace held credentials; it is removed on every exit (publication
+  # stays restricted to failures, removal does not).
+  rm -f "${_xtrace_log}" 2>/dev/null || true
 }
 
 ARTIFACT_DIR="${ARTIFACT_DIR:-/tmp/artifacts}"
@@ -150,14 +162,16 @@ _left_budget() {
 # _xml_escape <string>: escape XML special characters for attribute/body
 # interpolation (raw oc error output can contain quotes and ampersands).
 _xml_escape() {
-  local s="$1"
-  local _q=\'
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
-  s="${s//${_q}/&apos;}"
-  printf '%s' "${s}"
+  # Escape XML specials and drop bytes XML 1.0 forbids (C0 controls other
+  # than tab, newline and carriage return): a detail string carrying one
+  # would make the whole report unparseable. sed keeps the replacements
+  # literal regardless of the shell's patsub_replacement behavior.
+  printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' | sed \
+    -e 's/&/\&amp;/g' \
+    -e 's/</\&lt;/g' \
+    -e 's/>/\&gt;/g' \
+    -e 's/"/\&quot;/g' \
+    -e "s/'/\&apos;/g"
 }
 
 # _junit_seed: write the default-FAILING case before any work, atomically.
@@ -210,7 +224,7 @@ _junit_emit() {
   fi
   local _tmp
   _tmp=$(mktemp "$(dirname "${_jfile}")/.junit-XXXXXX")
-  cat > "${_tmp}" <<JUNITEOF
+  if ! cat > "${_tmp}" <<JUNITEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <testsuite name="${_jsuite}" tests="1" failures="${_fc}" errors="${_ec}" skipped="0" time="${_jd}">
   <testcase name="${_jn}" classname="lp-interop.OPP.${_jn}" time="${_jd}">
@@ -218,14 +232,17 @@ _junit_emit() {
   </testcase>
 </testsuite>
 JUNITEOF
-  mv -f "${_tmp}" "${_jfile}"
-  if [[ -n "${SHARED_DIR:-}" ]]; then
-    mkdir -p "${SHARED_DIR}/junit" || true
-    cp "${_jfile}" "${SHARED_DIR}/junit/" || true
+  then
+    echo ">>> JUNIT CONTRACT VIOLATION: could not write the report to ${_tmp}" >&2
+    rm -f "${_tmp}"
+    return 1
   fi
-  # Post-condition: tests>=1 and exit!=0 implies >=1 failure/error.
+  # Validate the candidate BEFORE installing or sharing it: an XML-invalid
+  # byte in a failure detail must not reach either destination.
+  # Post-condition: tests>=1 and exit!=0 implies >=1 failure/error, and
+  # exit==0 implies none.
   local _counts
-  _counts=$(python3 - "${_jfile}" <<'PYEOF' || echo "0 0 0"
+  _counts=$(python3 - "${_tmp}" <<'PYEOF' || echo "0 0 0"
 import sys, xml.etree.ElementTree as ET
 try:
     r = ET.parse(sys.argv[1]).getroot()
@@ -236,8 +253,60 @@ PYEOF
 )
   local _t _f _e
   read -r _t _f _e <<<"${_counts}"
-  if (( _t < 1 )) || { (( _jr != 0 )) && (( _f + _e < 1 )); }; then
+  if (( _t < 1 )) || { (( _jr != 0 )) && (( _f + _e < 1 )); } || { (( _jr == 0 )) && (( _f + _e > 0 )); }; then
     echo ">>> JUNIT CONTRACT VIOLATION: tests=${_t} failures=${_f} errors=${_e} exit=${_jr}" >&2
+    rm -f "${_tmp}"
+    return 1
+  fi
+  # OpenShift CI transfers only files at the root of SHARED_DIR, so the shared
+  # copy is a root-level file (never under junit/), staged to a hidden
+  # temporary file and renamed into place (a reader never sees a partial
+  # report). The shared copy is published from the VALIDATED candidate BEFORE
+  # the local report is installed, so a passing report never sits installed
+  # while its shared publication failed: on shared failure the local report
+  # is installed with a failing publication row instead, and a local-install
+  # failure removes the shared copy so no passing report outlives the failed
+  # publication.
+  if [[ -n "${SHARED_DIR:-}" ]]; then
+    _shared_tmp="$(mktemp "${SHARED_DIR}/.junit-shared-XXXXXX")"
+    if ! cp "${_tmp}" "${_shared_tmp}" || ! mv -fT -- "${_shared_tmp}" "${SHARED_DIR}/$(basename "${_jfile}")"; then
+      rm -f "${_shared_tmp}" 2>/dev/null || true
+      echo ">>> JUNIT CONTRACT VIOLATION: could not publish the shared report to ${SHARED_DIR}" >&2
+      # The local report carries the publication failure, not a passing row,
+      # and the fallback is validated before it is installed.
+      _pub_msg="$(_xml_escape "${_jn}: could not publish the shared report to ${SHARED_DIR}")"
+      _fx="<failure message=\"${_pub_msg}\" type=\"junit-publication\">the step failed to publish its JUnit report to the shared directory</failure>"
+      cat > "${_tmp}" <<JUNITEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="${_jsuite}" tests="1" failures="1" errors="0" skipped="0" time="${_jd}">
+  <testcase name="${_jn}" classname="lp-interop.OPP.${_jn}" time="${_jd}">
+    ${_fx}
+  </testcase>
+</testsuite>
+JUNITEOF
+      if python3 - "${_tmp}" <<'PYEOF' >/dev/null 2>&1
+import sys, xml.etree.ElementTree as ET
+try:
+    r = ET.parse(sys.argv[1]).getroot()
+    sys.exit(0 if int(r.get("failures", "0")) >= 1 else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+      then
+        mv -fT -- "${_tmp}" "${_jfile}" || echo ">>> JUNIT CONTRACT VIOLATION: could not install the publication-failure report ${_jfile}" >&2
+      else
+        rm -f "${_tmp}"
+        echo ">>> JUNIT CONTRACT VIOLATION: the publication-failure report failed validation; nothing is published" >&2
+      fi
+      return 1
+    fi
+  fi
+  if ! mv -fT -- "${_tmp}" "${_jfile}"; then
+    echo ">>> JUNIT CONTRACT VIOLATION: could not install the report ${_jfile}" >&2
+    rm -f "${_tmp}"
+    if [[ -n "${SHARED_DIR:-}" ]]; then
+      rm -f "${SHARED_DIR}/$(basename "${_jfile}")" 2>/dev/null || true
+    fi
     return 1
   fi
   echo ">>> JUNIT: ${_jfile} sha256=$(sha256sum "${_jfile}" | cut -d' ' -f1) bytes=$(wc -c < "${_jfile}") job=${PROW_JOB_ID:-local}"
@@ -246,16 +315,33 @@ PYEOF
 
 # _on_exit <recorded-status> [signal]: once-flagged handler; TERM/INT variants
 # pass an explicit signal and ignore $?.
+# One finalizer owns both the report and the exit status: while it runs, a
+# TERM/INT must not change the committed outcome, and a successful run that
+# cannot publish its passing report cannot report success.
+_finishing=0
 _on_exit() {
   local _rc="${1:-0}"
+  _finishing=1
   set +e
-  _junit_emit "${_rc}" "${2:-}" || true
+  if ! _junit_emit "${_rc}" "${2:-}"; then
+    if (( _rc == 0 )); then
+      _rc=1
+    fi
+  fi
   _opp_cleanup "${_rc}"
   exit "${_rc}"
 }
+_on_signal() {
+  if (( _finishing )); then
+    # The finalizer is already committing the recorded outcome; the signal
+    # cannot change the exit status or replace the committed report.
+    return 0
+  fi
+  _on_exit "$1" "$2"
+}
 trap '_on_exit $? ""' EXIT
-trap '_on_exit 143 TERM' TERM
-trap '_on_exit 130 INT' INT
+trap '_on_signal 143 TERM' TERM
+trap '_on_signal 130 INT' INT
 
 # _poll_jsonpath <resource> <name> <namespace> <jsonpath> <want> [fail-value]
 #                 [label]
@@ -267,6 +353,10 @@ trap '_on_exit 130 INT' INT
 # An object that does not exist yet ("(NotFound)") is absence, not an API
 # error: it is waited out and never classified as a query failure.
 _po_poll_interval=10
+# Stderr of the polled oc calls is kept out of the captured value (a warning
+# on a successful read must not pollute the jsonpath result) and retained in
+# this file for the failure classification below.
+_po_err_log="/tmp/opp-deploy-poll-stderr.$$.log"
 _poll_jsonpath() {
   local _res=$1 _name=$2 _ns=$3 _jp=$4 _want=$5
   local _failval="${6:-}" _label="${7:-poll}"
@@ -275,7 +365,12 @@ _poll_jsonpath() {
   if [[ -n "${_ns}" ]]; then _nsa=(-n "${_ns}"); fi
   _poll_last=""
   while :; do
-    if _out=$(oc get "${_res}" "${_name}" ${_nsa[@]+"${_nsa[@]}"} -o jsonpath="${_jp}" 2>&1); then
+    # Check the deadline before each request: the overrun reserve at the
+    # deadline covers a request already in flight, not a new one.
+    _left=$(( _poll_deadline - $(date +%s) ))
+    if (( _left <= 0 )); then return 1; fi
+    : > "${_po_err_log}"
+    if _out=$(oc get "${_res}" "${_name}" ${_nsa[@]+"${_nsa[@]}"} -o jsonpath="${_jp}" 2>"${_po_err_log}"); then
       _fails=0
       _poll_last="${_out}"
       if [[ "${_want}" == "@any" ]]; then
@@ -288,12 +383,15 @@ _poll_jsonpath() {
       if [[ -n "${_failval}" && "${_out}" == "${_failval}" ]]; then return 3; fi
     else
       _poll_last=""
-      if grep -qF '(NotFound)' <<<"${_out}"; then
-        : # object absent yet: wait, do not count as a query failure
+      _err="$(cat "${_po_err_log}" 2>/dev/null)"
+      if grep -qF '(NotFound)' <<<"${_err}"; then
+        # Confirmed absence also ends any query-failure streak: the contract
+        # counts three CONSECUTIVE query failures.
+        _fails=0
       else
         (( _fails += 1 )) || true
         if (( _fails >= 3 )); then
-          echo ">>> ${_label}: 3 consecutive queries failed (last: $(printf '%s' "${_out}" | head -1))" >&2
+          echo ">>> ${_label}: 3 consecutive queries failed (last: $(printf '%s' "${_err}" | head -1))" >&2
           return 2
         fi
       fi
@@ -319,6 +417,14 @@ _junit_seed
 : "${INTEROP__OPP__QUAY__REGISTRY_TIMEOUT:?}"
 : "${INTEROP__OPP__QUAY__ADMIN_JOB_TIMEOUT:?}"
 : "${INTEROP__OPP__QUAY__REPORT_ONLY:?}"
+# Report-only starts only on the exact value 1; any other non-empty value
+# would silently run the mutating install path a caller meant to be
+# read-only, so the input is rejected before any cluster call.
+if [[ "${INTEROP__OPP__QUAY__REPORT_ONLY}" != "0" && "${INTEROP__OPP__QUAY__REPORT_ONLY}" != "1" ]]; then
+  echo "ERROR: INTEROP__OPP__QUAY__REPORT_ONLY must be 0 or 1 (got '${INTEROP__OPP__QUAY__REPORT_ONLY}')"
+  _classify "quay-invalid-input" "INTEROP__OPP__QUAY__REPORT_ONLY failed validation"
+  exit 2
+fi
 
 # Input validation: channel name and integer-second timeouts.
 if ! [[ "${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
@@ -436,10 +542,25 @@ if [[ "${INTEROP__OPP__QUAY__REPORT_ONLY}" == "1" ]]; then
   # A failed read is kept as its own state (undecided), never folded into the
   # absent/empty answer: detection output must not report an API or RBAC error
   # as an object state.
-  _sub=$(oc get subscription.operators.coreos.com quay-operator -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{.spec.channel}') || _sub="undecided"
-  _csvp=$(oc get csv -n "${INTEROP__OPP__QUAY__NAMESPACE}" -l "operators.coreos.com/quay-operator.${INTEROP__OPP__QUAY__NAMESPACE}=" -o jsonpath='{.items[0].status.phase}') || _csvp="undecided"
-  _qr=$(oc get quayregistries.quay.redhat.com registry -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}') || _qr="undecided"
-  _pm=$(oc get packagemanifest quay-operator -n openshift-marketplace -o name) || _pm="undecided"
+  # A confirmed NotFound is absence: the named reads use --ignore-not-found
+  # and the CSV list read uses a range expression, so an empty successful
+  # result reports absent, not an index error. Other failures stay
+  # undecided.
+  _sub=$(oc get subscription.operators.coreos.com quay-operator -n "${INTEROP__OPP__QUAY__NAMESPACE}" --ignore-not-found -o jsonpath='{.spec.channel}') || _sub="undecided"
+  _csvp=$(oc get csv -n "${INTEROP__OPP__QUAY__NAMESPACE}" -l "operators.coreos.com/quay-operator.${INTEROP__OPP__QUAY__NAMESPACE}=" -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}') || _csvp="undecided"
+  _csvp="${_csvp%%$'\n'*}"
+  if _qr_name=$(oc get quayregistries.quay.redhat.com registry --ignore-not-found -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o name); then
+    if [[ -z "${_qr_name}" ]]; then
+      _qr="absent"
+    else
+      _qr=$(oc get quayregistries.quay.redhat.com registry -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}') || _qr="undecided"
+      # A present registry with no observed condition yet is pending, not absent.
+      [[ -n "${_qr}" ]] || _qr="pending"
+    fi
+  else
+    _qr="undecided"
+  fi
+  _pm=$(oc get packagemanifest quay-operator -n openshift-marketplace --ignore-not-found -o name) || _pm="undecided"
   if [[ "${_pm}" == "undecided" ]]; then
     _pm_state="undecided"
   elif [[ -n "${_pm}" ]]; then
@@ -611,7 +732,90 @@ _quay_admin_job_fail() {
 _quay_auth_curl() {
   local _cred=$1
   shift
-  curl -sk -K <(printf 'header = "Authorization: Bearer %s"\n' "${_cred}") "$@"
+  curl -s --cacert "${_quay_ca_file}" -K <(printf 'header = "Authorization: Bearer %s"\n' "${_cred}") "$@"
+}
+
+# The registry reads verify the Quay route's certificate against a bundle of
+# every CA that can anchor it, mirroring the quay smoke suite's trust
+# resolution: the route's own certificate (edge/re-encrypt routes carry it),
+# the certificates the Quay operator publishes for this QuayRegistry (a Quay
+# serving its own TLS sits behind a passthrough route, so only those can
+# verify it), the cluster's default ingress CA (configmap default-ingress-cert
+# in openshift-config-managed), and the image's system bundle (a route with a
+# publicly trusted certificate). Without a usable bundle the credentialed
+# reads do not run: a verification failure must stop the call, not downgrade
+# it to -k.
+_quay_ca_file="/tmp/quay-route-ca.$$.crt"
+_quay_load_route_ca() {
+  local _pem=""
+  # Idempotent within one step run: the bundle assembled earlier in this step
+  # is reused, so the registry check and the Job creation do not each spend
+  # the CA reads against the work budget.
+  if [[ -s "${_quay_ca_file}" ]]; then
+    return 0
+  fi
+  : > "${_quay_ca_file}"
+  _pem=$(oc get route registry-quay -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{.spec.tls.certificate}') || _pem=""
+  if [[ -n "${_pem}" ]]; then
+    printf '%s\n' "${_pem}" >> "${_quay_ca_file}"
+  fi
+  # Certificates the Quay operator owns for this registry, plus the ssl.cert
+  # its config secret carries when the Quay serves its own TLS. Tracing is
+  # off across the reads and the parse: the Secret list's base64 data must
+  # not reach the trace, and the cleanup scrub does not redact JSON values.
+  # Both documents are parsed whole from files (oc's JSON printer indents,
+  # so splitting stdin at a newline would corrupt both documents).
+  typeset _qr_json="" _sec_json=""
+  typeset -i _xtrace_was_on=0
+  if [[ "$-" == *x* ]]; then _xtrace_was_on=1; fi
+  set +x
+  : > "${_po_err_log}"
+  _qr_json=$(oc get quayregistries.quay.redhat.com registry -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o json 2>"${_po_err_log}") || _qr_json=""
+  _sec_json=$(oc get secrets -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o json 2>>"${_po_err_log}") || _sec_json=""
+  if [[ -n "${_qr_json}" && -n "${_sec_json}" ]]; then
+    # Both documents reach the parser through process substitution: no
+    # temporary file holds the namespace Secret list, so nothing lingers if
+    # the step is terminated mid-parse.
+    python3 -c '
+import base64, json, sys
+try:
+    with open(sys.argv[1]) as fh:
+        reg = json.load(fh)
+    with open(sys.argv[2]) as fh:
+        secrets = json.load(fh)
+except Exception:
+    sys.exit(0)
+spec = reg.get("spec") or {}
+config = spec.get("configBundleSecret") or spec.get("configSecret") or ""
+uid = (reg.get("metadata") or {}).get("uid") or ""
+name = (reg.get("metadata") or {}).get("name") or ""
+for s in secrets.get("items") or []:
+    meta = s.get("metadata") or {}
+    data = s.get("data") or {}
+    refs = meta.get("ownerReferences") or []
+    owned = any(r.get("kind") == "QuayRegistry" and (r.get("name") or "") == name and (r.get("uid") or "") == uid for r in refs)
+    if owned:
+        for key in ("ca.crt", "tls.crt"):
+            if data.get(key):
+                sys.stdout.write(base64.b64decode(data[key]).decode("utf-8", "replace") + "\n")
+        if data.get("ssl.cert"):
+            sys.stdout.write(base64.b64decode(data["ssl.cert"]).decode("utf-8", "replace") + "\n")
+    elif config and meta.get("name") == config:
+        for key in ("ssl.cert", "tls.crt", "ca.crt"):
+            if data.get(key):
+                sys.stdout.write(base64.b64decode(data[key]).decode("utf-8", "replace") + "\n")
+' <(printf '%s' "${_qr_json}") <(printf '%s' "${_sec_json}") >> "${_quay_ca_file}" 2>/dev/null || true
+  fi
+  if (( _xtrace_was_on )); then set -x; fi
+  _pem=$(oc get configmap default-ingress-cert -n openshift-config-managed -o jsonpath='{.data.ca-bundle\.crt}') || _pem=""
+  if [[ -n "${_pem}" ]]; then
+    printf '%s\n' "${_pem}" >> "${_quay_ca_file}"
+  fi
+  if [[ -f /etc/pki/tls/certs/ca-bundle.crt ]]; then
+    cat /etc/pki/tls/certs/ca-bundle.crt >> "${_quay_ca_file}" 2>/dev/null || true
+  fi
+  [[ -s "${_quay_ca_file}" ]] || return 1
+  return 0
 }
 
 # _quay_token_rejected <what> <kind> <code>: a 401 or 403 on a registry read.
@@ -679,12 +883,23 @@ _quay_devel_repo_role() {
 # defect and fails the step.
 _quay_org_repo_check() {
   local _token _host _path _code _grant _rejected=0 _rejected_kind=
+  # The CA bundle is assembled first: its reads (route, QuayRegistry,
+  # secrets, ingress configmap, each bounded to 20s) can spend up to about 80s
+  # before the first registry request, so the reserve below accounts for them.
+  if ! _quay_load_route_ca; then
+    _classify "quay-admin-ca-query-failed" "the CA bundle that can verify the registry-quay route certificate could not be assembled ($(printf '%s' "$(cat "${_po_err_log}" 2>/dev/null)" | head -1)); the registry reads are not sent over an unverified connection"
+    echo "ERROR: ${_class_detail}"
+    _dump_diagnostics
+    exit 1
+  fi
   if (( _work_deadline - _diag_reserve - $(date +%s) < 160 )); then
     # The check itself costs up to 140s (two 20s oc reads, two 30s object curls
-    # and two 20s permission curls).
+    # and two 20s permission curls). The CA assembly above is already spent;
+    # only what REMAINS is charged here, so a cached bundle does not inflate
+    # the threshold.
     # Starting it with less would TERM the step and write StepTerminated over the
     # real classification.
-    _classify "quay-admin-verify-timeout" "less than 160s of work budget left when the Quay registry check started; the check did not run, so the Objects may still be present"
+    _classify "quay-admin-verify-timeout" "less than 160s of work budget left when the Quay registry check started (after the CA assembly); the check did not run, so the Objects may still be present"
     echo "ERROR: ${_class_detail}"
     _dump_diagnostics
     exit 1
@@ -704,6 +919,12 @@ _quay_org_repo_check() {
   fi
   if [[ -z "${_host}" ]]; then
     _classify "quay-admin-registry-unreachable" "the registry-quay route has no host, so the registry reads cannot be addressed"
+    echo "ERROR: ${_class_detail}"
+    _dump_diagnostics
+    exit 1
+  fi
+  if ! _quay_load_route_ca; then
+    _classify "quay-admin-ca-query-failed" "the CA that issued the registry-quay route certificate could not be read ($(printf '%s' "$(cat "${_po_err_log}" 2>/dev/null)" | head -1)); the registry reads are not sent over an unverified connection"
     echo "ERROR: ${_class_detail}"
     _dump_diagnostics
     exit 1
@@ -837,10 +1058,16 @@ try:
     else:
         print("absent - -")
 except Exception:
-    print("absent - -")
-' "${_sd_policy}" "${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}") || _sd_out="absent - -"
+    # An unparseable list is undecided, never confirmed absence.
+    print("err - -")
+' "${_sd_policy}" "${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}") || _sd_out="err - -"
     _sd_ok="absent" _sd_ns="-" _sd_ch="-"
     read -r _sd_ok _sd_ns _sd_ch <<<"${_sd_out}"
+    if [[ "${_sd_ok}" == "err" ]]; then
+      _sd_ok="undecided"
+      _prop "operatorpolicy_state" "undecided"
+      echo ">>> NOTE: operatorpolicy list could not be parsed; self-disable withheld, install path runs"
+    fi
     _prop "operatorpolicy_namespace" "${_sd_ns:-unknown}"
     _prop "operatorpolicy_channel" "${_sd_ch:-unknown}"
     # The policy's spec channel is the REQUESTED channel, not the live one, so
@@ -928,39 +1155,47 @@ _prop "workaround_removal_ready" "false"
 _precondition_ok=false
 _pm_raw=""
 for _attempt in 1 2 3; do
-  if _pm_raw=$(oc get packagemanifest quay-operator -n openshift-marketplace -o json 2>&1); then
+  : > "${_po_err_log}"
+  # The catalog is selected by label, not by a named GET: OLM enforces name
+  # uniqueness only inside one catalog, so a same-named manifest from another
+  # catalog must not answer for redhat-operators. A successful read with no
+  # matching item is the typed absence; every read failure retries.
+  if _pm_raw=$(oc get packagemanifests -n openshift-marketplace -l catalog=redhat-operators -o json 2>"${_po_err_log}"); then
     _precondition_ok=true
     break
   fi
-  if grep -qi "not found" <<<"${_pm_raw}"; then
-    _classify "quay-catalog-missing" "packagemanifest quay-operator not found in openshift-marketplace (successful query)"
-    echo "ERROR: ${_class_detail}"
-    exit 1
-  fi
+  _pm_err="$(cat "${_po_err_log}" 2>/dev/null)"
   _backoff=$(( _attempt == 1 ? 5 : _attempt == 2 ? 15 : 30 ))
-  echo ">>> precondition query failed (attempt ${_attempt}/3), retrying in ${_backoff}s: $(printf '%s' "${_pm_raw}" | head -1)"
+  echo ">>> precondition query failed (attempt ${_attempt}/3), retrying in ${_backoff}s: $(printf '%s' "${_pm_err}" | head -1)"
   sleep "${_backoff}"
 done
 if [[ "${_precondition_ok}" != "true" ]]; then
-  _classify "quay-catalog-query-failed" "packagemanifest query errored after 3 attempts (non-reverting class): $(printf '%s' "${_pm_raw}" | head -1)"
+  _classify "quay-catalog-query-failed" "packagemanifest query errored after 3 attempts (non-reverting class): $(printf '%s' "${_pm_err:-undisclosed stderr}" | head -1)"
   echo "ERROR: ${_class_detail}"
   exit 1
 fi
 _channel_ok=$(printf '%s' "${_pm_raw}" | python3 -c '
 import json, sys
 try:
-    ch = sys.argv[1]
+    ch, pkg = sys.argv[1], sys.argv[2]
     d = json.load(sys.stdin)
-    chans = d.get("status", {}).get("channels", [])
-    names = [c.get("name") for c in chans if c.get("name")]
-    head = next((c.get("currentCSV") for c in chans if c.get("name") == ch), None)
-    print("ok " + str(head) if ch in names else "absent " + ",".join(names[:8]))
+    # The package server can answer a matching selector with "items": null;
+    # treat that as an empty list, not as a parse failure.
+    items = d.get("items") or []
+    item = next((i for i in items if i.get("metadata", {}).get("name") == pkg), None)
+    if item is None:
+        print("absent -")
+    else:
+        chans = (item.get("status") or {}).get("channels", [])
+        names = [c.get("name") for c in chans if c.get("name")]
+        head = next((c.get("currentCSV") for c in chans if c.get("name") == ch), None)
+        print("ok " + str(head) if ch in names else "absent " + ",".join(names[:8]))
 except Exception:
     print("error")
-' "${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}") || _channel_ok="error"
+' "${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}" "quay-operator") || _channel_ok="error"
 case "${_channel_ok}" in
   absent*)
-    _classify "quay-catalog-missing" "channel '${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}' not listed for quay-operator (${_channel_ok#absent })"
+    _classify "quay-catalog-missing" "channel '${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}' not listed for quay-operator in the redhat-operators catalog (${_channel_ok#absent })"
     echo "ERROR: ${_class_detail}"
     exit 1
     ;;
@@ -973,11 +1208,24 @@ esac
 echo ">>> precondition: quay-operator present; channel ${INTEROP__OPP__QUAY__OPERATOR_CHANNEL} head: ${_channel_ok#ok }"
 
 # --- Create-if-absent: namespace (policy-install-quay.yaml carries the
-#     cluster-monitoring label; ensured idempotently) ---
+#     cluster-monitoring label set on the create request; an adopted
+#     namespace keeps its existing labels) ---
 if oc get namespace "${INTEROP__OPP__QUAY__NAMESPACE}" >/dev/null 2>&1; then
   _prop "quay_namespace" "adopted"
 else
-  if oc create namespace "${INTEROP__OPP__QUAY__NAMESPACE}" 2>&1; then
+  # The monitoring label rides the create request: a namespace this step
+  # creates gets the required value, while an adopted (or concurrently
+  # created) namespace keeps its existing configuration per the
+  # no-overwrite contract.
+  if cat <<EOF | oc create -f - 2>&1
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: "${INTEROP__OPP__QUAY__NAMESPACE}"
+  labels:
+    openshift.io/cluster-monitoring: "true"
+EOF
+  then
     _prop "quay_namespace" "created"
   elif oc get namespace "${INTEROP__OPP__QUAY__NAMESPACE}" >/dev/null 2>&1; then
     _prop "quay_namespace" "race-tolerated"
@@ -987,7 +1235,6 @@ else
     exit 1
   fi
 fi
-oc label namespace "${INTEROP__OPP__QUAY__NAMESPACE}" openshift.io/cluster-monitoring=true --overwrite >/dev/null 2>&1 || true
 
 # --- Create-if-absent: OperatorGroup (name local-quay, targetNamespaces
 #     [local-quay]; any existing group is adopted; a second group in one
@@ -1001,11 +1248,11 @@ else
 apiVersion: operators.coreos.com/v1
 kind: OperatorGroup
 metadata:
-  name: ${INTEROP__OPP__QUAY__NAMESPACE}
-  namespace: ${INTEROP__OPP__QUAY__NAMESPACE}
+  name: "${INTEROP__OPP__QUAY__NAMESPACE}"
+  namespace: "${INTEROP__OPP__QUAY__NAMESPACE}"
 spec:
   targetNamespaces:
-    - ${INTEROP__OPP__QUAY__NAMESPACE}
+    - "${INTEROP__OPP__QUAY__NAMESPACE}"
 EOF
   then
     if [[ -n "$(oc get operatorgroups.operators.coreos.com -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o name)" ]]; then
@@ -1022,26 +1269,40 @@ EOF
   fi
 fi
 
+# _record_channel_state <provenance>: record the live Subscription channel and
+# its mismatch with the requested channel. The mismatch is compared only
+# after a successful read: an unreadable channel records channel_observed
+# unknown and never fabricates a mismatch. Both adoption paths use it, so a
+# concurrently created Subscription gets the same check.
+_record_channel_state() {
+  local _ch="" _ch_rc=0
+  _ch=$(oc get subscription.operators.coreos.com quay-operator -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{.spec.channel}') || _ch_rc=$?
+  _prop "quay_subscription" "$1"
+  if (( _ch_rc != 0 )); then
+    _prop "channel_observed" "unknown"
+    return 0
+  fi
+  _prop "channel_observed" "${_ch}"
+  if [[ -n "${_ch}" && "${_ch}" != "${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}" ]]; then
+    echo ">>> NOTE: existing Subscription channel '${_ch}' != requested '${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}' - adopting, not overwriting (a live OperatorPolicy is the owner)"
+    _prop "channel_mismatch" "${_ch}!=${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}"
+  fi
+}
+
 # --- Create-if-absent: Subscription (oc create, not apply: if a second writer
 #     (a live OperatorPolicy) wins the race, create fails AlreadyExists and
 #     we adopt; never overwrite) ---
 if oc get subscription.operators.coreos.com quay-operator -n "${INTEROP__OPP__QUAY__NAMESPACE}" >/dev/null 2>&1; then
-  _existing_ch=$(oc get subscription.operators.coreos.com quay-operator -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{.spec.channel}') || _existing_ch="unknown"
-  _prop "quay_subscription" "adopted"
-  _prop "channel_observed" "${_existing_ch}"
-  if [[ "${_existing_ch}" != "${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}" ]]; then
-    echo ">>> NOTE: existing Subscription channel '${_existing_ch}' != requested '${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}' - adopting, not overwriting (a live OperatorPolicy is the owner)"
-    _prop "channel_mismatch" "${_existing_ch}!=${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}"
-  fi
+  _record_channel_state "adopted"
 else
   if ! cat <<EOF | oc create -f - 2>&1
 apiVersion: operators.coreos.com/v1alpha1
 kind: Subscription
 metadata:
   name: quay-operator
-  namespace: ${INTEROP__OPP__QUAY__NAMESPACE}
+  namespace: "${INTEROP__OPP__QUAY__NAMESPACE}"
   labels:
-    operators.coreos.com/quay-operator.${INTEROP__OPP__QUAY__NAMESPACE}: ""
+    "operators.coreos.com/quay-operator.${INTEROP__OPP__QUAY__NAMESPACE}": ""
 spec:
   channel: "${INTEROP__OPP__QUAY__OPERATOR_CHANNEL}"
   installPlanApproval: Automatic
@@ -1051,8 +1312,7 @@ spec:
 EOF
   then
     if oc get subscription.operators.coreos.com quay-operator -n "${INTEROP__OPP__QUAY__NAMESPACE}" >/dev/null 2>&1; then
-      _prop "quay_subscription" "race-tolerated"
-      _prop "channel_observed" "$(oc get subscription.operators.coreos.com quay-operator -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{.spec.channel}' || echo unknown)"
+      _record_channel_state "race-tolerated"
       echo ">>> NOTE: Subscription created concurrently by another writer - adopting"
     else
       _classify "quay-subscription-create-error" "failed to create Subscription quay-operator"
@@ -1189,7 +1449,7 @@ apiVersion: quay.redhat.com/v1
 kind: QuayRegistry
 metadata:
   name: registry
-  namespace: ${INTEROP__OPP__QUAY__NAMESPACE}
+  namespace: "${INTEROP__OPP__QUAY__NAMESPACE}"
 spec:
   configBundleSecret: init-config-bundle-secret
   components:
@@ -1320,13 +1580,23 @@ if [[ "${_secret_state}" == "present" ]]; then
 fi
 _job_state=$(_quay_admin_job_state)
 _job_wait=0
+_job_force_replace=0
 _decided_uid=""
 _install_adopted=0
 if [[ "${_job_state}" == "query-failed" ]]; then
   _quay_admin_job_query_fail
 fi
 if [[ "${_job_state}" == "failed" ]] && (( _admin_secrets )); then
-  _quay_admin_job_fail
+  # A Failed Job that wrote all four Secrets is REPAIRABLE now that the
+  # replacement resumes from durable state: instead of failing the step, the
+  # finished Job is replaced and the registry check at the end gates the
+  # outcome. The repair decision is scoped to THIS Job's UID: a later
+  # snapshot showing a different (completed) Job adopts instead.
+  echo ">>> NOTE: the create-admin-user Job failed after writing all four Secrets; replacing it so the resumable retry completes the remaining setup"
+  _prop "quay_admin_job_failed_repair" "true"
+  _admin_secrets=0
+  _job_force_replace=1
+  _job_repair_uid="${_decided_uid:-}"
 fi
 if (( _admin_secrets )) && [[ "${_job_state}" != "live" ]]; then
   _install_adopted=1
@@ -1340,13 +1610,13 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: create-admin-user
-  namespace: ${INTEROP__OPP__QUAY__NAMESPACE}
+  namespace: "${INTEROP__OPP__QUAY__NAMESPACE}"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: create-admin-user
-  namespace: ${INTEROP__OPP__QUAY__NAMESPACE}
+  namespace: "${INTEROP__OPP__QUAY__NAMESPACE}"
 rules:
   - apiGroups:
       - ""
@@ -1379,7 +1649,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: create-admin-user
-  namespace: ${INTEROP__OPP__QUAY__NAMESPACE}
+  namespace: "${INTEROP__OPP__QUAY__NAMESPACE}"
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -1387,7 +1657,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: create-admin-user
-    namespace: ${INTEROP__OPP__QUAY__NAMESPACE}
+    namespace: "${INTEROP__OPP__QUAY__NAMESPACE}"
 EOF
   for _obj in serviceaccount/create-admin-user role/create-admin-user rolebinding/create-admin-user; do
     if ! oc get "${_obj}" -n "${INTEROP__OPP__QUAY__NAMESPACE}" >/dev/null 2>&1; then
@@ -1433,9 +1703,10 @@ EOF
   fi
   if [[ "${_job_state}" == "query-failed" ]]; then
     _quay_admin_job_query_fail
-  elif [[ "${_job_state}" == "failed" ]] && (( _admin_secrets )); then
-    _quay_admin_job_fail
   elif [[ "${_job_state}" == "live" ]]; then
+    # A live Job is never a repair target: an earlier failed Job's flag
+    # must not carry over.
+    _job_force_replace=0
     # Deleting a live Job loses the credentials it has already generated, and the
     # single-shot replacement cannot re-initialize a non-empty database. Wait for
     # it instead, inside the same INTEROP__OPP__QUAY__ADMIN_JOB_TIMEOUT budget, so the
@@ -1485,24 +1756,88 @@ EOF
             _quay_admin_secrets_query_fail
           fi
           if [[ "${_secret_state}" == "present" ]]; then
-            # A Failed Job leaves the registry half-configured even with all four
-            # Secrets, so it keeps its own class and its log, exactly as on the
-            # branch above.
-            if [[ "${_partial_state}" == "failed" ]]; then
-              _quay_admin_job_fail
+            # The Secret re-read can span a Job replacement: refresh the Job
+            # snapshot before adopting, route a live replacement to the wait
+            # path, and adopt only when the finished Job is unchanged (or gone,
+            # with its Secrets durable).
+            read -r _post_secret_state _post_secret_uid <<<"$(_quay_admin_job_snapshot)"
+            if [[ "${_post_secret_state}" == "query-failed" ]]; then
+              _quay_admin_job_query_fail
             fi
-            _admin_secrets=1
-            _install_adopted=1
-            _prop "quay_admin_secrets" "adopted-late"
-            _prop "quay_admin_job" "skipped-existing-secrets"
-            echo ">>> create-admin-user: the Job finished and all four secrets are present on re-read - not touching the Job"
+            if [[ "${_post_secret_state}" == "live" ]]; then
+              _job_state="live"
+              _job_wait=1
+              _install_adopted=1
+              _job_force_replace=0
+              _prop "quay_admin_job_inherited" "live"
+              echo ">>> create-admin-user Job is live under the name after the Secrets re-read; waiting for it"
+            elif [[ "${_post_secret_uid}" == "${_decided_uid}" || "${_post_secret_state}" == "absent" ]]; then
+              # Carry the refreshed snapshot into the later gates so a terminal
+              # replacement is not mistaken for the one already judged. A
+              # different completed Job than the one the repair flag was set
+              # for is adopted, never replaced with the stale flag.
+              if (( _job_force_replace )) && [[ -n "${_job_repair_uid:-}" && "${_post_secret_uid}" != "${_job_repair_uid}" && "${_post_secret_state}" == "complete" ]]; then
+                _job_force_replace=0
+                _admin_secrets=1
+              fi
+              _job_state="${_post_secret_state}"
+              _decided_uid="${_post_secret_uid}"
+              # A Failed Job that wrote all four Secrets is REPAIRABLE now that
+              # the replacement Job resumes from durable state: instead of
+              # failing the step, the finished Job is replaced and the registry
+              # check at the end gates the outcome.
+              if [[ "${_partial_state}" == "failed" || "${_post_secret_state}" == "failed" ]]; then
+                echo ">>> NOTE: the create-admin-user Job failed after writing all four Secrets; replacing it so the resumable retry completes the remaining setup"
+                _prop "quay_admin_job_failed_repair" "true"
+                _admin_secrets=0
+                _job_force_replace=1
+                _job_repair_uid="${_post_secret_uid}"
+              fi
+              if (( ! _job_force_replace )); then
+                _admin_secrets=1
+                _install_adopted=1
+                _prop "quay_admin_secrets" "adopted-late"
+                _prop "quay_admin_job" "skipped-existing-secrets"
+                echo ">>> create-admin-user: the Job finished and all four secrets are present on re-read - not touching the Job"
+              fi
+            else
+              # The finished Job under the name is a replacement: judge it the
+              # same way before adopting the Secrets it or its predecessor
+              # wrote, and carry its snapshot into the later gates. A
+              # completed replacement is adopted and any earlier repair flag
+              # is cleared; a failed one gets its own repair decision scoped
+              # to its UID.
+              _job_state="${_post_secret_state}"
+              _decided_uid="${_post_secret_uid}"
+              if [[ "${_post_secret_state}" == "complete" ]]; then
+                _job_force_replace=0
+              elif [[ "${_post_secret_state}" == "failed" ]]; then
+                # The replacement failed after writing all four Secrets: it
+                # is repairable by a resumable replacement, not a step failure.
+                echo ">>> NOTE: the create-admin-user Job failed after writing all four Secrets; replacing it so the resumable retry completes the remaining setup"
+                _prop "quay_admin_job_failed_repair" "true"
+                _admin_secrets=0
+                _job_force_replace=1
+                _job_repair_uid="${_post_secret_uid}"
+              fi
+              if (( ! _job_force_replace )); then
+                _admin_secrets=1
+              _install_adopted=1
+              _prop "quay_admin_secrets" "adopted-late"
+              _prop "quay_admin_job" "skipped-existing-secrets-replaced"
+              echo ">>> create-admin-user: the replacement Job finished and all four secrets are present on re-read - not touching the Job"
+              fi
+            fi
           fi
         fi
         if (( ! _admin_secrets )); then
-          _classify "quay-admin-partial-state" "quayadmin exists but quaydevel/quay-pull-secret/quay-integration are not all present; the policy Job cannot re-initialize an already-initialized Quay database (see policy-config-quay.yaml create-admin-user)"
-          echo "ERROR: ${_class_detail}"
-          _dump_diagnostics
-          exit 1
+          # The replacement Job is resumable: quayadmin without the rest is
+          # unfinished bootstrap state, not a dead end. The Job below resumes
+          # from the durable Secrets instead of re-initializing the database,
+          # so the flow continues to the replace/create decision and the
+          # registry check at the end still gates the exit.
+          echo ">>> NOTE: quayadmin exists without the full Secret set; the replacement Job resumes the unfinished setup from the durable Secrets"
+          _prop "quay_admin_partial_state" "true"
         fi
       fi
     elif ! grep -qF '(NotFound)' <<<"${_qa_out}"; then
@@ -1519,7 +1854,31 @@ EOF
     # the Secrets is stale and is replaced: the Job's own guard and its
     # non-empty-database check keep a retry safe, and a retry is the only
     # recovery from a transient failure such as an unreachable route.
-    if [[ "${_job_state}" == "complete" || "${_job_state}" == "failed" ]] && (( ! _admin_secrets )); then
+    if [[ "${_job_state}" == "complete" || "${_job_state}" == "failed" ]] && (( ! _admin_secrets || _job_force_replace )); then
+      # The replacement's prerequisites (CA bundle + ConfigMap) are prepared
+      # BEFORE the failed Job is deleted: a transient ConfigMap failure must
+      # not leave a step with no Job and no replacement, because the deleted
+      # Job carried the record that lets a resumed run finish the bootstrap.
+      if ! _quay_load_route_ca; then
+        _classify "quay-admin-ca-query-failed" "the CA bundle that can verify the registry-quay route certificate could not be assembled before replacing the create-admin-user Job ($(printf '%s' "$(cat "${_po_err_log}" 2>/dev/null)" | head -1)); the failed Job is retained"
+        echo "ERROR: ${_class_detail}"
+        _dump_diagnostics
+        exit 1
+      fi
+      _ca_patch_f="$(mktemp)"
+      jq -nc --rawfile pem "${_quay_ca_file}" '{data: {"ca-bundle.crt": $pem}}' > "${_ca_patch_f}" 2>>"${_po_err_log}" || true
+      if ! oc patch configmap quay-route-ca -n "${INTEROP__OPP__QUAY__NAMESPACE}" --type=merge --patch-file="${_ca_patch_f}" >>"${_po_err_log}" 2>&1; then
+        if oc create configmap quay-route-ca -n "${INTEROP__OPP__QUAY__NAMESPACE}" --from-file=ca-bundle.crt="${_quay_ca_file}" >>"${_po_err_log}" 2>&1; then
+          : # created fresh
+        elif ! oc patch configmap quay-route-ca -n "${INTEROP__OPP__QUAY__NAMESPACE}" --type=merge --patch-file="${_ca_patch_f}" >>"${_po_err_log}" 2>&1; then
+          rm -f "${_ca_patch_f}"
+          _classify "quay-admin-ca-query-failed" "the quay-route-ca ConfigMap could not be published before replacing the create-admin-user Job ($(printf '%s' "$(cat "${_po_err_log}" 2>/dev/null)" | head -1)); the failed Job is retained"
+          echo "ERROR: ${_class_detail}"
+          _dump_diagnostics
+          exit 1
+        fi
+      fi
+      rm -f "${_ca_patch_f}" 2>/dev/null || true
       # Deleting by name can remove a Job this step never observed: a live
       # policy-owned Job that replaced the finished one while the RBAC objects
       # were created. Deleting it loses the credentials it generated, and its
@@ -1634,21 +1993,105 @@ EOF
               _prop "quay_admin_job_inherited" "live"
               echo ">>> create-admin-user Job is live under the name after the Secrets re-read; waiting for it"
             else
-              # A Failed Job leaves the registry half-configured even with all
-              # four Secrets, so it keeps its own class and its log here too.
+              # A Failed Job that wrote all four Secrets is repairable: the
+              # replacement resumes from durable state, so the finished Job
+              # is replaced and the registry check at the end gates the
+              # outcome. A completed Job is adopted unchanged.
               if [[ "${_recheck_state}" == "failed" ]]; then
-                _quay_admin_job_fail
+                echo ">>> NOTE: the create-admin-user Job failed after writing all four Secrets; replacing it so the resumable retry completes the remaining setup"
+                _prop "quay_admin_job_failed_repair" "true"
+                _admin_secrets=0
+                _job_force_replace=1
               fi
-              _admin_secrets=1
-              _install_adopted=1
-              _prop "quay_admin_secrets" "adopted-late"
-              _prop "quay_admin_job" "skipped-existing-secrets"
-              echo ">>> create-admin-user: the Job that replaced the observed one wrote all four secrets - not touching the Job"
+              if (( ! _job_force_replace )); then
+                _admin_secrets=1
+                _install_adopted=1
+                _prop "quay_admin_secrets" "adopted-late"
+                _prop "quay_admin_job" "skipped-existing-secrets"
+                echo ">>> create-admin-user: the Job that replaced the observed one wrote all four secrets - not touching the Job"
+              fi
             fi
           fi
         fi
       fi
       if (( ! _admin_secrets )) && (( ! _job_wait )) && [[ "${_delete_state}" == "complete" || "${_delete_state}" == "failed" ]]; then
+        # The replacement Job is resumable, so quaydevel or quayadmin present
+        # with missing derived Secrets is recoverable state, not a dead end:
+        # the delete proceeds and the replacement resumes from the durable
+        # credentials. Two states are NOT recoverable and keep the terminal
+        # Job: an UNREADABLE Secret (presence unknown), and quaydevel present
+        # WITHOUT quayadmin (the replacement's user mode reads the quayadmin
+        # token; without it the replacement dies on adoption).
+        # Both durable credentials are probed with confirmed reads and the
+        # keys the replacement's resume mode needs are verified BEFORE the
+        # delete is authorized: existing Secret objects without the required
+        # keys would doom the replacement to die on adoption.
+        for _cred in quaydevel quayadmin; do
+          _cr_out=""
+          if ! _cr_out=$(oc get secret "${_cred}" -n "${INTEROP__OPP__QUAY__NAMESPACE}" --request-timeout="$(_left_budget 20)" 2>&1); then
+            if ! grep -qF '(NotFound)' <<<"${_cr_out}"; then
+              _classify "quay-admin-secrets-query-failed" "the ${_cred} Secret could not be read before the stale-Job decision ($(printf '%s' "${_cr_out}" | head -1)); presence is unknown, so the Job is left in place"
+              echo "ERROR: ${_class_detail}"
+              _dump_diagnostics
+              exit 1
+            fi
+            continue
+          fi
+          # Key validation without tracing values: the replacement's user
+          # mode reads quayadmin's token plus quaydevel's password/basic;
+          # its admin mode reads quayadmin's token. Tracing is off across
+          # the read and the parse so the Secret JSON never reaches the
+          # trace (the raw trace is removed at cleanup either way).
+          _xtrace_was_on=0
+          if [[ "$-" == *x* ]]; then _xtrace_was_on=1; fi
+          set +x
+          _ck_json=""
+          _ck_json=$(oc get secret "${_cred}" -n "${INTEROP__OPP__QUAY__NAMESPACE}" --request-timeout="$(_left_budget 20)" -o json 2>/dev/null) || _ck_json=""
+          if [[ -n "${_ck_json}" ]]; then
+            _ck_missing=""
+            _ck_missing=$(printf '%s' "${_ck_json}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    data = d.get("data") or {}
+    need = {"quayadmin": ["token"], "quaydevel": ["password", "basic"]}[sys.argv[1]]
+    print(",".join(k for k in need if not data.get(k)))
+except Exception:
+    print("unreadable")
+' "${_cred}" 2>/dev/null) || _ck_missing="unreadable"
+            if [[ -n "${_ck_missing}" && "${_ck_missing}" != "unreadable" ]]; then
+              _classify "quay-admin-partial-state" "the ${_cred} Secret exists but is missing the keys the replacement needs (${_ck_missing}); replacing the Job would die on adoption, so the finished Job is retained"
+              echo "ERROR: ${_class_detail}"
+              _dump_diagnostics
+              exit 1
+            fi
+            if [[ "${_ck_missing}" == "unreadable" ]]; then
+              if (( _xtrace_was_on )); then set -x; fi
+              _classify "quay-admin-secrets-query-failed" "the ${_cred} Secret's keys could not be checked before the stale-Job decision; the finished Job is left in place"
+              echo "ERROR: ${_class_detail}"
+              _dump_diagnostics
+              exit 1
+            fi
+          fi
+          if (( _xtrace_was_on )); then set -x; fi
+          if [[ "${_cred}" == "quaydevel" ]]; then
+            # quaydevel present without quayadmin: the replacement's user
+            # mode reads the quayadmin token and would die on adoption.
+            _qa_out=""
+            if ! _qa_out=$(oc get secret quayadmin -n "${INTEROP__OPP__QUAY__NAMESPACE}" --request-timeout="$(_left_budget 20)" 2>&1); then
+              if grep -qF '(NotFound)' <<<"${_qa_out}"; then
+                _classify "quay-admin-partial-state" "quaydevel exists but quayadmin does not; the replacement Job cannot resume without the quayadmin token, so the finished Job is retained (see policy-config-quay.yaml create-admin-user)"
+                echo "ERROR: ${_class_detail}"
+                _dump_diagnostics
+                exit 1
+              fi
+              _classify "quay-admin-secrets-query-failed" "the quayadmin Secret could not be read before the stale-Job decision ($(printf '%s' "${_qa_out}" | head -1)); presence is unknown, so the Job is left in place"
+              echo "ERROR: ${_class_detail}"
+              _dump_diagnostics
+              exit 1
+            fi
+          fi
+        done
         # The check above is a name-level read, so the delete carries the
         # observed UID as an API precondition: oc delete has no --uid flag, and a
         # replacement Job that appears between the read and the delete must make
@@ -1838,7 +2281,38 @@ EOF
       fi
     fi
     if (( ! _job_wait )) && (( ! _admin_secrets )); then
+      # The repair flag drove the delete above; it is cleared here so the
+      # NEW Job's outcome is judged on its own state, never with the earlier
+      # Job's flag.
+      _job_force_replace=0
       _create_rc=0
+      # The pre-delete step already assembled the bundle and published the
+      # ConfigMap; the idempotent loader returns early when the bundle file
+      # still exists, so the create gate only verifies the ConfigMap is
+      # present (a concurrent deletion between the two is the only gap).
+      if ! _quay_load_route_ca; then
+        _classify "quay-admin-ca-query-failed" "the CA bundle that can verify the registry-quay route certificate could not be assembled before creating the create-admin-user Job ($(printf '%s' "$(cat "${_po_err_log}" 2>/dev/null)" | head -1)); credentials are not sent over an unverified connection"
+        echo "ERROR: ${_class_detail}"
+        _dump_diagnostics
+        exit 1
+      fi
+      if ! oc get configmap quay-route-ca -n "${INTEROP__OPP__QUAY__NAMESPACE}" >/dev/null 2>&1; then
+        # Absent (a concurrent deletion): republish from the assembled
+        # bundle. `data` matches the create path's --from-file semantics for
+        # a text file, and jq JSON-escapes the PEM's newlines.
+        _ca_patch_f="$(mktemp)"
+        jq -nc --rawfile pem "${_quay_ca_file}" '{data: {"ca-bundle.crt": $pem}}' > "${_ca_patch_f}" 2>>"${_po_err_log}" || true
+        if ! oc patch configmap quay-route-ca -n "${INTEROP__OPP__QUAY__NAMESPACE}" --type=merge --patch-file="${_ca_patch_f}" >>"${_po_err_log}" 2>&1; then
+          if ! oc create configmap quay-route-ca -n "${INTEROP__OPP__QUAY__NAMESPACE}" --from-file=ca-bundle.crt="${_quay_ca_file}" >>"${_po_err_log}" 2>&1; then
+            rm -f "${_ca_patch_f}"
+            _classify "quay-admin-ca-query-failed" "the quay-route-ca ConfigMap could not be published for the create-admin-user Job ($(printf '%s' "$(cat "${_po_err_log}" 2>/dev/null)" | head -1))"
+            echo "ERROR: ${_class_detail}"
+            _dump_diagnostics
+            exit 1
+          fi
+        fi
+        rm -f "${_ca_patch_f}" 2>/dev/null || true
+      fi
       _create_out=$(cat <<'JOBEOF' | oc create -f - 2>&1
 apiVersion: batch/v1
 kind: Job
@@ -1862,6 +2336,7 @@ spec:
             - |
               #!/usr/bin/env bash
               set -euo pipefail
+              shopt -s inherit_errexit
               set -x
 
               function quay_cmd() {
@@ -1914,16 +2389,42 @@ spec:
                 fi
               }
 
+              # A required mutation whose body carries a credential: the body
+              # is streamed on stdin (never argv, never a traced argument),
+              # with tracing off across the call.
+              function quay_required_body() {
+                local _m=$1 _verb=$2 _path=$3 _body=$4
+                set +x
+                if ! printf '%s' "${_body}" | curl -X "${_verb}" -s -o /dev/null -w '%{http_code}' \
+                  --cacert /etc/quay-route-ca/ca-bundle.crt --connect-timeout 10 --max-time 60 \
+                  -H 'Content-Type: application/json' \
+                  -H @<( set +x; printf 'Authorization: Bearer %s\n' "${TOKEN}" ) \
+                  "https://${QUAY_HOST}${_path}" --data @- > /tmp/quay_required_status; then
+                  rm -f /tmp/quay_required_status
+                  set -x
+                  echo "[ERROR] required mutation transport failed: ${_m} ${_verb} ${_path}" 1>&2
+                  exit 1
+                fi
+                local _status
+                _status="$(cat /tmp/quay_required_status)"
+                rm -f /tmp/quay_required_status
+                set -x
+                if [ "${_status}" != "200" ] && [ "${_status}" != "201" ]; then
+                  echo "[ERROR] required mutation failed: ${_m} ${_verb} ${_path} (HTTP ${_status})" 1>&2
+                  exit 1
+                fi
+              }
+
               # A read whose result decides whether a create runs. quay_cmd
               # cannot serve that: under -f an expected 404 (the object does not
               # exist yet) and a transport, auth, or server failure all come back
               # as one nonzero status, so a failed read would collapse into the
               # same branch as a definite absence and the branch would write.
               # Prints the response body, then a final line carrying the HTTP
-              # status. -s -k without -f and without -L: this is a direct
+              # status. -s with --cacert, without -f and without -L: this is a direct
               # endpoint status probe, not a redirect-following body fetch.
               function quay_api_get() {
-                curl -s -k -w '\n%{http_code}' \
+                curl -s --cacert /etc/quay-route-ca/ca-bundle.crt -w '\n%{http_code}' \
                   --connect-timeout 10 --max-time 30 \
                   -H @<( set +x; printf 'Authorization: Bearer %s\n' "$TOKEN" ) "https://${QUAY_HOST}$1"
               }
@@ -1946,7 +2447,13 @@ spec:
               fi
               echo "done"
 
-              CURL_OPTS="-fsSLk --connect-timeout 10 --max-time 60"
+              # Verify the registry certificate with the CA bundle the parent
+              # step mounted; without it no credential is sent.
+              if [ ! -s /etc/quay-route-ca/ca-bundle.crt ]; then
+                echo "[ERROR] /etc/quay-route-ca/ca-bundle.crt is missing or empty; refusing to send credentials over an unverified connection" 1>&2
+                exit 1
+              fi
+              CURL_OPTS="-fsSL --cacert /etc/quay-route-ca/ca-bundle.crt --connect-timeout 10 --max-time 60"
               QUAY_ADMIN=quayadmin
               QUAY_USER=quaydevel
               QUAY_USER_SECRET="${QUAY_USER}"
@@ -1956,8 +2463,43 @@ spec:
               QUAY_ORG_EMAIL=devel@myorg.com
               QUAY_USER_EMAIL=devel-user@myorg.com
               QUAY_REPO=example
-              if RESULT=$(oc get secret -n "${INTEROP__OPP__QUAY__NAMESPACE}" "${QUAY_USER_SECRET}"); then
-                echo "Quay user configuration secret already exists: ${QUAY_USER_SECRET} in namespace ${INTEROP__OPP__QUAY__NAMESPACE}"
+              # Durable bootstrap state: the database can only be initialized
+              # once, so a retry resumes from the Secrets an earlier run wrote
+              # instead of re-initializing. quaydevel carries the user
+              # password: with it, only the derived Secrets are ensured.
+              # quayadmin without quaydevel means the user setup is unfinished
+              # and resumes from the admin token. With neither, the registry
+              # is uninitialized and the initialize call runs below. A user
+              # that exists without its Secret is not resumable (the password
+              # is unrecoverable) and fails on the create call below.
+              RESUME_MODE="none"
+              QUAY_PASSWORD=""
+              BASE64AUTH=""
+              TOKEN=""
+              # Only a CONFIRMED NotFound selects a lower resume mode: a read
+              # that fails for any other reason leaves the bootstrap state
+              # unknown, and creating credentials against unknown state can
+              # collide with a user that exists.
+              if RESULT=$(oc get secret -n "${INTEROP__OPP__QUAY__NAMESPACE}" "${QUAY_USER_SECRET}" 2>&1); then
+                echo "[INFO] ${QUAY_USER_SECRET} already exists; resuming the remaining setup without reinitializing the database"
+                RESUME_MODE="user"
+                set +x
+                QUAY_PASSWORD=$(oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" extract secret/"${QUAY_USER_SECRET}" --keys=password --to=- | tr -d "\n")
+                BASE64AUTH=$(oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" extract secret/"${QUAY_USER_SECRET}" --keys=basic --to=- | tr -d "\n")
+                TOKEN=$(oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" extract secret/quayadmin --keys=token --to=- | tr -d "\n")
+                if [ -z "${QUAY_PASSWORD}" ] || [ -z "${BASE64AUTH}" ] || [ -z "${TOKEN}" ]; then
+                  echo "[ERROR] ${QUAY_USER_SECRET} or quayadmin is missing the password/basic/token key; the bootstrap state cannot be adopted" 1>&2
+                  exit 1
+                fi
+                set -x
+              elif ! grep -qF '(NotFound)' <<<"${RESULT}"; then
+                echo "[ERROR] the ${QUAY_USER_SECRET} Secret could not be read; bootstrap state is unknown, refusing to create credentials" 1>&2
+                exit 1
+              elif RESULT=$(oc get secret -n "${INTEROP__OPP__QUAY__NAMESPACE}" quayadmin 2>&1); then
+                echo "[INFO] quayadmin already exists; resuming the unfinished user setup without reinitializing the database"
+                RESUME_MODE="admin"
+              elif ! grep -qF '(NotFound)' <<<"${RESULT}"; then
+                echo "[ERROR] the quayadmin Secret could not be read; bootstrap state is unknown, refusing to create credentials" 1>&2
                 exit 1
               fi
 
@@ -1968,19 +2510,175 @@ spec:
               # the generated user password and both basic credentials reach the
               # Job log, which is published with the artifacts. Tracing resumes at
               # the end of the window, after the last Secret is written.
+              if [ "${RESUME_MODE}" = "admin" ]; then
+                set +x
+                TOKEN=$(oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" extract secret/quayadmin --keys=token --to=- | tr -d "\n")
+                if [ -z "${TOKEN}" ]; then
+                  echo "[ERROR] quayadmin exists but carries no token; the admin session cannot be adopted" 1>&2
+                  exit 1
+                fi
+                set -x
+              fi
+              if [ "${RESUME_MODE}" != "none" ]; then
+                # Resumed setup: the user exists (user mode) or is created now
+                # (admin mode); the derived Secrets are ensured, never
+                # overwritten.
+                if [ "${RESUME_MODE}" = "admin" ]; then
+                  # The user may already exist from the interrupted run (its
+                  # Secret was lost, so the password is unknown): a create
+                  # would collide, so existence is probed first and an
+                  # existing user gets a fresh password through the
+                  # superuser update path. Only a confirmed absence creates.
+                  set +x
+                  _USR_READ="$(quay_api_get "/api/v1/superuser/users/${QUAY_USER}")"
+                  _USR_STATUS="${_USR_READ##*$'\n'}"
+                  set -x
+                  typeset -i URC=0
+                  if [ "${_USR_STATUS}" = "404" ]; then
+                    set +x
+                    RESPONSE=$(quay_cmd Bearer POST /api/v1/superuser/users/ "{ \"username\": \"$QUAY_USER\", \"email\": \"$QUAY_USER_EMAIL\", \"access_token\": true}") || URC=$?
+                    set -x
+                    if [ "${URC}" -ne 0 ]; then
+                      echo "[ERROR] failed to create Quay user ${QUAY_USER} (curl rc=${URC}); user secrets not created." 1>&2
+                      exit 1
+                    fi
+                    set +x
+                    QUAY_PASSWORD=$(printf '%s' "$RESPONSE" | jq -r '.password // empty')
+                    set -x
+                  elif [[ "${_USR_STATUS}" == 2* ]]; then
+                    set +x
+                    QUAY_PASSWORD=$(head -c 8 /dev/urandom | base64 | tr -d "=" | tr -d "\n")
+                    if [ -z "${QUAY_PASSWORD}" ]; then
+                      echo "[ERROR] password generation failed; refusing to create ${QUAY_USER_SECRET}" 1>&2
+                      exit 1
+                    fi
+                    quay_required_body "password-reset" PUT "/api/v1/superuser/users/${QUAY_USER}" "{ \"password\": \"$QUAY_PASSWORD\" }"
+                    set -x
+                  else
+                    echo "[ERROR] could not determine whether Quay user ${QUAY_USER} exists (HTTP ${_USR_STATUS:-no response}); refusing to create credentials" 1>&2
+                    exit 1
+                  fi
+                  set +x
+                  if [ -z "$QUAY_PASSWORD" ]; then
+                    echo "[ERROR] superuser/users response carried no password; refusing to create ${QUAY_USER_SECRET}" 1>&2
+                    exit 1
+                  fi
+                  BASE64AUTH=$(printf '%s' "${QUAY_USER}:${QUAY_PASSWORD}" | base64 -w0)
+                  echo "[INFO] Creating ${QUAY_USER_SECRET} secret ..."
+                  oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" create secret generic "${QUAY_USER_SECRET}" \
+                    --from-file=password=<( set +x; printf '%s' "${QUAY_PASSWORD}" ) \
+                    --from-file=basic=<(printf '%s' "${BASE64AUTH}" )
+                  set -x
+                fi
+                # The derived Secrets are validated, not merely present: an
+                # existing quay-pull-secret or quay-integration carrying an
+                # OLD credential (its user is gone, or the token was rotated)
+                # is derived material for the CURRENT credentials and is
+                # updated IN PLACE (a merge patch: no delete window a
+                # concurrent pull could fall into), so the lanes never pull
+                # with a dead credential. The value reads keep stderr out of
+                # the values (a warning on a successful read must not look
+                # like a mismatch); a read failure that is not a confirmed
+                # NotFound is inconclusive: the Secret is left in place and
+                # the step fails.
+                _jq_errf="$(mktemp)"
+                echo "[INFO] Ensuring quay-pull-secret ..."
+                set +x
+                _ps_auth=""
+                _ps_rc=0
+                _ps_cfg=""
+                if _ps_cfg=$(oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" get secret quay-pull-secret -o jsonpath='{.data.\.dockerconfigjson}' 2>"${_jq_errf}"); then
+                  _ps_auth=$(printf '%s' "${_ps_cfg}" | base64 -d 2>/dev/null | python3 -c '
+              import json, sys
+              try:
+                  d = json.load(sys.stdin)
+                  print(((d.get("auths") or {}).get(sys.argv[1]) or {}).get("auth", ""))
+              except Exception:
+                  print("")
+              ' "${QUAY_HOST}")
+                else
+                  _ps_rc=$?
+                fi
+                if (( _ps_rc != 0 )) && ! grep -qF '(NotFound)' <<<"$(cat "${_jq_errf}" 2>/dev/null)"; then
+                  rm -f "${_jq_errf}"
+                  echo "[ERROR] the quay-pull-secret Secret could not be read; leaving it in place and failing instead of replacing on an inconclusive read" 1>&2
+                  exit 1
+                fi
+                if [ "${_ps_auth}" != "${BASE64AUTH}" ]; then
+                  _ps_b64="$(printf '%s' "{ \"auths\": { \"$QUAY_HOST\": { \"auth\": \"$BASE64AUTH\" } }}" | base64 -w0)"
+                  _ps_patch_f="$(mktemp)"
+                  printf '{"data":{".dockerconfigjson":"%s"}}' "${_ps_b64}" > "${_ps_patch_f}"
+                  _ps_patch_out=""
+                  if ! _ps_patch_out=$(oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" patch secret quay-pull-secret --type=merge --patch-file="${_ps_patch_f}" 2>&1); then
+                    if grep -qF '(NotFound)' <<<"${_ps_patch_out}"; then
+                      printf '%s' "{ \"auths\": { \"$QUAY_HOST\": { \"auth\": \"$BASE64AUTH\" } }}" | oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" create secret generic quay-pull-secret --from-file=.dockerconfigjson=/dev/stdin --type=kubernetes.io/dockerconfigjson
+                    else
+                      rm -f "${_ps_patch_f}" 2>/dev/null || true
+                      echo "[ERROR] could not update quay-pull-secret in place: $(printf '%s' "${_ps_patch_out}" | head -1)" 1>&2
+                      exit 1
+                    fi
+                  fi
+                  rm -f "${_ps_patch_f}" 2>/dev/null || true
+                fi
+                echo "[INFO] Ensuring quay integration token secret ..."
+                _it_token=""
+                _it_rc=0
+                _it_tok=""
+                : > "${_jq_errf}"
+                if _it_tok=$(oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" get secret quay-integration -o jsonpath='{.data.token}' 2>"${_jq_errf}"); then
+                  _it_token=$(printf '%s' "${_it_tok}" | base64 -d 2>/dev/null | tr -d "\n")
+                else
+                  _it_rc=$?
+                fi
+                if (( _it_rc != 0 )) && ! grep -qF '(NotFound)' <<<"$(cat "${_jq_errf}" 2>/dev/null)"; then
+                  rm -f "${_jq_errf}"
+                  echo "[ERROR] the quay-integration Secret could not be read; leaving it in place and failing instead of replacing on an inconclusive read" 1>&2
+                  exit 1
+                fi
+                if [ "${_it_token}" != "${TOKEN}" ]; then
+                  _it_b64="$(printf '%s' "${TOKEN}" | base64 -w0)"
+                  _it_patch_f="$(mktemp)"
+                  printf '{"data":{"token":"%s"}}' "${_it_b64}" > "${_it_patch_f}"
+                  _it_patch_out=""
+                  if ! _it_patch_out=$(oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" patch secret quay-integration --type=merge --patch-file="${_it_patch_f}" 2>&1); then
+                    if grep -qF '(NotFound)' <<<"${_it_patch_out}"; then
+                      oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" create secret generic quay-integration \
+                        --from-file=token=<( set +x; printf '%s' "${TOKEN}" )
+                    else
+                      rm -f "${_it_patch_f}" 2>/dev/null || true
+                      echo "[ERROR] could not update quay-integration in place: $(printf '%s' "${_it_patch_out}" | head -1)" 1>&2
+                      exit 1
+                    fi
+                  fi
+                  rm -f "${_it_patch_f}" 2>/dev/null || true
+                fi
+                rm -f "${_jq_errf}"
+                set -x
+                # End of the credential window for the resumed path.
+                set -x
+              fi
+              if [ "${RESUME_MODE}" = "none" ]; then
               set +x
               ADMINPASS=$(head -c 8 /dev/urandom | base64 | tr -d "=" | tr -d "\n")
               # The initialize body carries the generated admin password, so it
               # is built in an assignment and streamed on stdin: never in argv.
               typeset INIT_JSON="{ \"username\": \"quayadmin\", \"password\": \"${ADMINPASS}\", \"email\": \"quayadmin@example.com\", \"access_token\": true}"
               CURL_RC=0
-              RESULT=$(printf '%s' "${INIT_JSON}" | curl -fsSLk --connect-timeout 10 --max-time 120 -X POST "https://${QUAY_HOST}/api/v1/user/initialize" --header 'Content-Type: application/json' --data @-) || CURL_RC=$?
+              RESULT=$(printf '%s' "${INIT_JSON}" | curl -fsSL --cacert /etc/quay-route-ca/ca-bundle.crt --connect-timeout 10 --max-time 120 -X POST "https://${QUAY_HOST}/api/v1/user/initialize" --header 'Content-Type: application/json' --data @-) || CURL_RC=$?
               if [ $CURL_RC -ne 0 ]; then
                 echo "Quay user initialization call failed (curl rc=${CURL_RC}); no secrets created." 1>&2
                 exit 1
               fi
               if grep -q "non-empty database" <<<"$RESULT"; then
-                echo "Quay user configuration failed, the database has been initialized."
+                echo "Quay user configuration failed, the database has been initialized (checking for bootstrap Secrets to distinguish an interrupted initialization from a foreign one)."
+                _ij_out=""
+                if _ij_out=$(oc -n "${INTEROP__OPP__QUAY__NAMESPACE}" get secret quayadmin 2>&1); then
+                  echo "quayadmin exists: an earlier bootstrap run initialized the database and its remaining state is repairable by a resumed Job" 1>&2
+                elif grep -qF '(NotFound)' <<<"${_ij_out}"; then
+                  echo "quayadmin absent: the database is initialized but its owner cannot be determined from this Job (an interrupted earlier run writes quayadmin after initialize, and a foreign writer leaves no Secrets); this Job cannot adopt it" 1>&2
+                else
+                  echo "quayadmin could not be read: $(printf '%s' "${_ij_out}" | head -1)" 1>&2
+                fi
                 exit 1
               else
                 echo "[INFO] Destroy any previous secrets ..."
@@ -2035,6 +2733,7 @@ spec:
                 # is written, so control flow below is traced again.
                 set -x
               fi
+              fi
 
               echo "[INFO] Looking for initial organization ..."
               _ORG_READ="$(quay_api_get "/api/v1/organization/${QUAY_ORG}")"
@@ -2067,7 +2766,10 @@ spec:
               echo "[INFO] Looking for org application ..."
               # The only way to get another OAuth token is to go to: Organization -> Applications -> {app} -> Generate Token
               # If there was a programatic way to do it here, we could avoid the problem with the bearer token expiring after 150min
-              APPLICATION=automation
+              # The lookup must use the SAME name the create uses, or a
+              # resumed run would find nothing and re-create an app that
+              # already exists (the create fails on the collision).
+              APPLICATION="${QUAY_ORG}-automation"
               # The applications response carries the automation app's
               # client_secret: app_view decrypts it for an org admin, and this
               # request runs as one. Tracing stays off from the read through the
@@ -2158,11 +2860,18 @@ spec:
           image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
           imagePullPolicy: Always
           name: create-admin-user
+          volumeMounts:
+            - mountPath: /etc/quay-route-ca
+              name: quay-route-ca
       dnsPolicy: ClusterFirst
       restartPolicy: Never
       serviceAccount: create-admin-user
       serviceAccountName: create-admin-user
       terminationGracePeriodSeconds: 30
+      volumes:
+        - configMap:
+            name: quay-route-ca
+          name: quay-route-ca
 JOBEOF
       ) || _create_rc=$?
       if (( _create_rc != 0 )); then
