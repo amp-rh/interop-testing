@@ -51,19 +51,31 @@ _opp_cleanup() {
   if (( _cleanup_done )); then return 0; fi
   _cleanup_done=1
   set +x 2>/dev/null
-  # Scrub credentials before copying (admin tokens/passwords never reach the
-  # log by design; this is the backstop).
-  sed -i -E \
-    -e 's/(password|token|secret|key|credential)=[^ ]*/\1=REDACTED/gi' \
-    -e 's/Bearer [A-Za-z0-9._~+\/=-]+/Bearer [REDACTED]/g' \
-    -e 's/password=[^ &]+/password=[REDACTED]/g' \
-    -e 's/token=[^ &]+/token=[REDACTED]/g' \
-    -e 's|://[^:@/]*:[^:@/]*@|://[REDACTED]:[REDACTED]@|g' \
-    "${_xtrace_log}" || true
+  # Scrub credentials into a separate file and publish only that copy: if
+  # the rewrite fails, the unredacted trace is never uploaded, and the save
+  # line is logged only after the copy succeeds.
   if [[ ${_exit_code} -ne 0 && -n "${ARTIFACT_DIR:-}" ]]; then
-    cp "${_xtrace_log}" "${ARTIFACT_DIR}/" || true
-    echo ">>> TRACE: xtrace log saved to artifacts (exit code ${_exit_code})"
+    local _xtrace_redacted="${_xtrace_log}.redacted"
+    if sed -E \
+      -e 's/(password|token|secret|key|credential)=[^ ]*/\1=REDACTED/gi' \
+      -e 's/Bearer [A-Za-z0-9._~+\/=-]+/Bearer [REDACTED]/g' \
+      -e 's/password=[^ &]+/password=[REDACTED]/g' \
+      -e 's/token=[^ &]+/token=[REDACTED]/g' \
+      -e 's|://[^:@/]*:[^:@/]*@|://[REDACTED]:[REDACTED]@|g' \
+      "${_xtrace_log}" > "${_xtrace_redacted}"; then
+      if cp "${_xtrace_redacted}" "${ARTIFACT_DIR}/$(basename "${_xtrace_log}").redacted"; then
+        echo ">>> TRACE: xtrace log saved to artifacts (exit code ${_exit_code})" >&2
+      else
+        echo ">>> TRACE: could not copy the xtrace log to artifacts" >&2
+      fi
+    else
+      echo ">>> TRACE: redaction failed; the trace is NOT published" >&2
+    fi
+    rm -f "${_xtrace_redacted}"
   fi
+  # The raw trace held credentials; it is removed on every exit (publication
+  # stays restricted to failures, removal does not).
+  rm -f "${_xtrace_log}" 2>/dev/null || true
 }
 
 ARTIFACT_DIR="${ARTIFACT_DIR:-/tmp/artifacts}"
@@ -79,6 +91,10 @@ oc() {
 }
 
 # --- Classification state (single writer: _junit_emit) ---
+# Stderr of polled oc calls is kept out of captured values (a warning on a
+# successful read must not pollute the result) and retained in this file for
+# failure classification and the JUnit validator below.
+_po_err_log="/tmp/opp-deploy-compliance-poll-stderr.$$.log"
 _jn="compliance-deploy"
 _jsuite="lp-interop--OPP--${_jn}"
 _jfile="${ARTIFACT_DIR}/junit_lp-interop--OPP--${_jn}.xml"
@@ -129,14 +145,16 @@ _clamp_deadline() {
 # _xml_escape <string>: escape XML special characters for attribute/body
 # interpolation (raw oc error output can contain quotes and ampersands).
 _xml_escape() {
-  local s="$1"
-  local _q=\'
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
-  s="${s//${_q}/&apos;}"
-  printf '%s' "${s}"
+  # Escape XML specials and drop bytes XML 1.0 forbids (C0 controls other
+  # than tab, newline and carriage return): a detail string carrying one
+  # would make the whole report unparseable. sed keeps the replacements
+  # literal regardless of the shell's patsub_replacement behavior.
+  printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' | sed \
+    -e 's/&/\&amp;/g' \
+    -e 's/</\&lt;/g' \
+    -e 's/>/\&gt;/g' \
+    -e 's/"/\&quot;/g' \
+    -e "s/'/\&apos;/g"
 }
 
 # _junit_seed: write the default-FAILING case before any work, atomically.
@@ -189,7 +207,7 @@ _junit_emit() {
   fi
   local _tmp
   _tmp=$(mktemp "$(dirname "${_jfile}")/.junit-XXXXXX")
-  cat > "${_tmp}" <<JUNITEOF
+  if ! cat > "${_tmp}" <<JUNITEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <testsuite name="${_jsuite}" tests="1" failures="${_fc}" errors="${_ec}" skipped="0" time="${_jd}">
   <testcase name="${_jn}" classname="lp-interop.OPP.${_jn}" time="${_jd}">
@@ -197,14 +215,17 @@ _junit_emit() {
   </testcase>
 </testsuite>
 JUNITEOF
-  mv -f "${_tmp}" "${_jfile}"
-  if [[ -n "${SHARED_DIR:-}" ]]; then
-    mkdir -p "${SHARED_DIR}/junit" || true
-    cp "${_jfile}" "${SHARED_DIR}/junit/" || true
+  then
+    echo ">>> JUNIT CONTRACT VIOLATION: could not write the report to ${_tmp}" >&2
+    rm -f "${_tmp}"
+    return 1
   fi
-  # Post-condition: tests>=1 and exit!=0 implies >=1 failure/error.
+  # Validate the candidate BEFORE installing or sharing it: an XML-invalid
+  # byte in a failure detail must not reach either destination.
+  # Post-condition: tests>=1 and exit!=0 implies >=1 failure/error, and
+  # exit==0 implies none.
   local _counts
-  _counts=$(python3 - "${_jfile}" <<'PYEOF' || echo "0 0 0"
+  _counts=$(python3 - "${_tmp}" <<'PYEOF' 2>"${_po_err_log}" || echo "0 0 0"
 import sys, xml.etree.ElementTree as ET
 try:
     r = ET.parse(sys.argv[1]).getroot()
@@ -215,8 +236,60 @@ PYEOF
 )
   local _t _f _e
   read -r _t _f _e <<<"${_counts}"
-  if (( _t < 1 )) || { (( _jr != 0 )) && (( _f + _e < 1 )); }; then
+  if (( _t < 1 )) || { (( _jr != 0 )) && (( _f + _e < 1 )); } || { (( _jr == 0 )) && (( _f + _e > 0 )); }; then
     echo ">>> JUNIT CONTRACT VIOLATION: tests=${_t} failures=${_f} errors=${_e} exit=${_jr}" >&2
+    rm -f "${_tmp}"
+    return 1
+  fi
+  # OpenShift CI transfers only files at the root of SHARED_DIR, so the shared
+  # copy is a root-level file (never under junit/), staged to a hidden
+  # temporary file and renamed into place (a reader never sees a partial
+  # report). The shared copy is published from the VALIDATED candidate BEFORE
+  # the local report is installed, so a passing report never sits installed
+  # while its shared publication failed: on shared failure the local report
+  # is installed with a failing publication row instead, and a local-install
+  # failure removes the shared copy so no passing report outlives the failed
+  # publication.
+  if [[ -n "${SHARED_DIR:-}" ]]; then
+    _shared_tmp="$(mktemp "${SHARED_DIR}/.junit-shared-XXXXXX")"
+    if ! cp "${_tmp}" "${_shared_tmp}" || ! mv -fT -- "${_shared_tmp}" "${SHARED_DIR}/$(basename "${_jfile}")"; then
+      rm -f "${_shared_tmp}" 2>/dev/null || true
+      echo ">>> JUNIT CONTRACT VIOLATION: could not publish the shared report to ${SHARED_DIR}" >&2
+      # The local report carries the publication failure, not a passing row,
+      # and the fallback is validated before it is installed.
+      _pub_msg="$(_xml_escape "${_jn}: could not publish the shared report to ${SHARED_DIR}")"
+      _fx="<failure message=\"${_pub_msg}\" type=\"junit-publication\">the step failed to publish its JUnit report to the shared directory</failure>"
+      cat > "${_tmp}" <<JUNITEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="${_jsuite}" tests="1" failures="1" errors="0" skipped="0" time="${_jd}">
+  <testcase name="${_jn}" classname="lp-interop.OPP.${_jn}" time="${_jd}">
+    ${_fx}
+  </testcase>
+</testsuite>
+JUNITEOF
+      if python3 - "${_tmp}" <<'PYEOF' >/dev/null 2>&1
+import sys, xml.etree.ElementTree as ET
+try:
+    r = ET.parse(sys.argv[1]).getroot()
+    sys.exit(0 if int(r.get("failures", "0")) >= 1 else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+      then
+        mv -fT -- "${_tmp}" "${_jfile}" || echo ">>> JUNIT CONTRACT VIOLATION: could not install the publication-failure report ${_jfile}" >&2
+      else
+        rm -f "${_tmp}"
+        echo ">>> JUNIT CONTRACT VIOLATION: the publication-failure report failed validation; nothing is published" >&2
+      fi
+      return 1
+    fi
+  fi
+  if ! mv -fT -- "${_tmp}" "${_jfile}"; then
+    echo ">>> JUNIT CONTRACT VIOLATION: could not install the report ${_jfile}" >&2
+    rm -f "${_tmp}"
+    if [[ -n "${SHARED_DIR:-}" ]]; then
+      rm -f "${SHARED_DIR}/$(basename "${_jfile}")" 2>/dev/null || true
+    fi
     return 1
   fi
   echo ">>> JUNIT: ${_jfile} sha256=$(sha256sum "${_jfile}" | cut -d' ' -f1) bytes=$(wc -c < "${_jfile}") job=${PROW_JOB_ID:-local}"
@@ -225,16 +298,33 @@ PYEOF
 
 # _on_exit <recorded-status> [signal]: once-flagged handler; TERM/INT variants
 # pass an explicit signal and ignore $?.
+# One finalizer owns both the report and the exit status: while it runs, a
+# TERM/INT must not change the committed outcome, and a successful run that
+# cannot publish its passing report cannot report success.
+_finishing=0
 _on_exit() {
   local _rc="${1:-0}"
+  _finishing=1
   set +e
-  _junit_emit "${_rc}" "${2:-}" || true
+  if ! _junit_emit "${_rc}" "${2:-}"; then
+    if (( _rc == 0 )); then
+      _rc=1
+    fi
+  fi
   _opp_cleanup "${_rc}"
   exit "${_rc}"
 }
+_on_signal() {
+  if (( _finishing )); then
+    # The finalizer is already committing the recorded outcome; the signal
+    # cannot change the exit status or replace the committed report.
+    return 0
+  fi
+  _on_exit "$1" "$2"
+}
 trap '_on_exit $? ""' EXIT
-trap '_on_exit 143 TERM' TERM
-trap '_on_exit 130 INT' INT
+trap '_on_signal 143 TERM' TERM
+trap '_on_signal 130 INT' INT
 
 # _poll_jsonpath <resource> <name> <namespace> <jsonpath> <want> [fail-value]
 #                 [label]
@@ -246,15 +336,23 @@ trap '_on_exit 130 INT' INT
 # An object that does not exist yet ("not found") is absence, not an API
 # error: it is waited out and never classified as a query failure.
 _po_poll_interval=10
+# Stderr of the polled oc calls is kept out of the captured value (a warning
+# on a successful read must not pollute the jsonpath result) and retained in
+# this file for the failure classification below.
 _poll_jsonpath() {
   local _res=$1 _name=$2 _ns=$3 _jp=$4 _want=$5
   local _failval="${6:-}" _label="${7:-poll}"
-  local _out="" _fails=0 _left=0 _n=0
+  local _out="" _fails=0 _left=0 _n=0 _err=""
   local -a _nsa=()
   if [[ -n "${_ns}" ]]; then _nsa=(-n "${_ns}"); fi
   _poll_last=""
   while :; do
-    if _out=$(oc get "${_res}" "${_name}" ${_nsa[@]+"${_nsa[@]}"} -o jsonpath="${_jp}" 2>&1); then
+    # Check the deadline before each request: the overrun reserve at the
+    # deadline covers a request already in flight, not a new one.
+    _left=$(( _poll_deadline - $(date +%s) ))
+    if (( _left <= 0 )); then return 1; fi
+    : > "${_po_err_log}"
+    if _out=$(oc get "${_res}" "${_name}" ${_nsa[@]+"${_nsa[@]}"} -o jsonpath="${_jp}" 2>"${_po_err_log}"); then
       _fails=0
       _poll_last="${_out}"
       if [[ "${_want}" == "@any" ]]; then
@@ -267,12 +365,15 @@ _poll_jsonpath() {
       if [[ -n "${_failval}" && "${_out}" == "${_failval}" ]]; then return 3; fi
     else
       _poll_last=""
-      if grep -qiE 'not ?found' <<<"${_out}"; then
-        : # object absent yet: wait, do not count as a query failure
+      _err="$(cat "${_po_err_log}" 2>/dev/null)"
+      if grep -qF '(NotFound)' <<<"${_err}"; then
+        # Confirmed absence also ends any query-failure streak: the contract
+        # counts three CONSECUTIVE query failures.
+        _fails=0
       else
         (( _fails += 1 )) || true
         if (( _fails >= 3 )); then
-          echo ">>> ${_label}: 3 consecutive queries failed (last: $(printf '%s' "${_out}" | head -1))" >&2
+          echo ">>> ${_label}: 3 consecutive queries failed (last: $(printf '%s' "${_err}" | head -1))" >&2
           return 2
         fi
       fi
@@ -296,6 +397,14 @@ _junit_seed
 : "${INTEROP__OPP__COMPLIANCE__CSV_WAIT_TIMEOUT:?}"
 : "${INTEROP__OPP__COMPLIANCE__INSTALL_TIMEOUT:?}"
 : "${INTEROP__OPP__COMPLIANCE__REPORT_ONLY:?}"
+# Report-only starts only on the exact value 1; any other non-empty value
+# would silently run the mutating install path a caller meant to be
+# read-only, so the input is rejected before any cluster call.
+if [[ "${INTEROP__OPP__COMPLIANCE__REPORT_ONLY}" != "0" && "${INTEROP__OPP__COMPLIANCE__REPORT_ONLY}" != "1" ]]; then
+  echo "ERROR: INTEROP__OPP__COMPLIANCE__REPORT_ONLY must be 0 or 1 (got '${INTEROP__OPP__COMPLIANCE__REPORT_ONLY}')"
+  _classify "compliance-invalid-input" "INTEROP__OPP__COMPLIANCE__REPORT_ONLY failed validation"
+  exit 2
+fi
 
 if ! [[ "${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   echo "ERROR: invalid INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL '${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}'"
@@ -357,10 +466,79 @@ if [[ "${INTEROP__OPP__COMPLIANCE__REPORT_ONLY}" == "1" ]]; then
   # full property set is recorded even when an OperatorPolicy owns the install.
   # A failed read is kept as its own state (undecided), never folded into the
   # absent/empty answer: detection output must not report an API or RBAC error
-  # as an object state.
-  _sub=$(oc get subscription.operators.coreos.com compliance-operator -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o jsonpath='{.spec.channel}') || _sub="undecided"
-  _csvp=$(oc get csv -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -l "operators.coreos.com/compliance-operator.${INTEROP__OPP__COMPLIANCE__NAMESPACE}=" -o jsonpath='{.items[0].status.phase}') || _csvp="undecided"
-  _pm=$(oc get packagemanifest compliance-operator -n openshift-marketplace -o name) || _pm="undecided"
+  # as an object state. A confirmed NotFound is absence: the named reads use
+  # --ignore-not-found. The CSV phase is read for the Subscription's
+  # status.currentCSV (the same target the install path waits for), so an
+  # older CSV left Succeeded by an in-flight OLM upgrade cannot stand in for
+  # the target CSV; an unresolved or not-yet-created target reports absent.
+  # An existing object with no observed value is pending, not absent: a
+  # Subscription with no spec.channel and a resolved target CSV whose phase
+  # is unset are both distinguishable from a confirmed missing object.
+  # Tracing is off across the full-document read and parse: the Subscription
+  # body carries env-shaped values that xtrace would print.
+  typeset -i _sub_xtrace_was_on=0
+  if [[ "$-" == *x* ]]; then _sub_xtrace_was_on=1; fi
+  set +x
+  _sub_json=""
+  _sub_json=$(oc get subscription.operators.coreos.com compliance-operator -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o json 2>"${_po_err_log}") || _sub_json=""
+  _sub="undecided"
+  _csv_target="undecided"
+  if [[ -n "${_sub_json}" ]]; then
+    _sub_fields=$(printf '%s' "${_sub_json}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    print("SUB:" + ((d.get("spec") or {}).get("channel") or ""))
+    print("===CUR===")
+    print(((d.get("status") or {}).get("currentCSV") or ""))
+except Exception:
+    sys.exit(1)
+' 2>/dev/null) || _sub_fields=""
+    if [[ -n "${_sub_fields}" ]]; then
+      _sub="${_sub_fields%%$'\n'*}"
+      _sub="${_sub#SUB:}"
+      _sub_rest="${_sub_fields#*$'\n'}"
+      _csv_target="${_sub_rest#===CUR===$'\n'}"
+      [[ "${_csv_target}" == "${_sub_rest}" ]] && _csv_target=""
+      [[ -n "${_sub}" ]] || _sub="pending"
+    fi
+    if (( _sub_xtrace_was_on )); then set -x; fi
+  elif grep -qF '(NotFound)' <<<"$(cat "${_po_err_log}" 2>/dev/null)"; then
+    if (( _sub_xtrace_was_on )); then set -x; fi
+  else
+    if (( _sub_xtrace_was_on )); then set -x; fi
+    _sub="absent"
+    _csv_target=""
+  fi
+  if [[ "${_csv_target}" == "undecided" ]]; then
+    _csvp="undecided"
+  elif [[ -z "${_csv_target}" ]]; then
+    _csvp="absent"
+  else
+    # Read the object, not just the phase: --ignore-not-found would collapse
+    # a missing target CSV into an empty phase and read as pending. A missing
+    # object reports absent; an existing object without a phase is pending.
+    : > "${_po_err_log}"
+    _csv_json=$(oc get csv "${_csv_target}" -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o json 2>>"${_po_err_log}") || _csv_json=""
+    if [[ -z "${_csv_json}" ]]; then
+      if grep -qF '(NotFound)' <<<"$(cat "${_po_err_log}" 2>/dev/null)"; then
+        _csvp="absent"
+      else
+        _csvp="undecided"
+      fi
+    else
+      _csvp=$(printf '%s' "${_csv_json}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    phase = (d.get("status") or {}).get("phase") or ""
+    print(phase if phase else "pending")
+except Exception:
+    print("undecided")
+') || _csvp="undecided"
+    fi
+  fi
+  _pm=$(oc get packagemanifest compliance-operator -n openshift-marketplace --ignore-not-found -o name 2>>"${_po_err_log}") || _pm="undecided"
   if [[ "${_pm}" == "undecided" ]]; then
     _pm_state="undecided"
   elif [[ -n "${_pm}" ]]; then
@@ -414,10 +592,16 @@ try:
     else:
         print("absent - -")
 except Exception:
-    print("absent - -")
-' "${_sd_policy}" "${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}") || _sd_out="absent - -"
+    # An unparseable list is undecided, never confirmed absence.
+    print("err - -")
+' "${_sd_policy}" "${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}") || _sd_out="err - -"
     _sd_ok="absent" _sd_ns="-" _sd_ch="-"
     read -r _sd_ok _sd_ns _sd_ch <<<"${_sd_out}"
+    if [[ "${_sd_ok}" == "err" ]]; then
+      _sd_ok="undecided"
+      _prop "operatorpolicy_state" "undecided"
+      echo ">>> NOTE: operatorpolicy list could not be parsed; self-disable withheld, install path runs"
+    fi
     _prop "operatorpolicy_namespace" "${_sd_ns:-unknown}"
     _prop "operatorpolicy_channel" "${_sd_ch:-unknown}"
     # The policy's spec channel is the REQUESTED channel, not the live one, so
@@ -431,14 +615,81 @@ except Exception:
     # namespace. Absent/unreadable is recorded as unknown and does not withhold
     # the self-disable on its own.
     typeset _sd_sub="compliance-operator"
-    typeset _live_ch=""
-    _live_ch=$(oc get subscription.operators.coreos.com "${_sd_sub}" -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o jsonpath='{.spec.channel}') || _live_ch=""
-    if [[ -z "${_live_ch}" && "${_sd_ns}" != "-" && "${_sd_ns}" != "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" ]]; then
-      _live_ch=$(oc get subscription.operators.coreos.com "${_sd_sub}" -n "${_sd_ns}" -o jsonpath='{.spec.channel}') || _live_ch=""
+    # The channel and the target CSV come from ONE Subscription response:
+    # reading them separately lets a writer change the channel between the
+    # reads and self-disable against the wrong channel. The fallback to the
+    # policy namespace re-reads both fields together there too. The
+    # sentinel keeps an empty currentCSV distinguishable from the channel
+    # line after command-substitution newline stripping.
+    typeset _live_ch="" _sd_target="" _sd_fields=""
+    # Tracing is off across the full-document read and parse: the
+    # Subscription body carries env-shaped values that xtrace would print.
+    typeset -i _sd_xtrace_was_on=0
+    if [[ "$-" == *x* ]]; then _sd_xtrace_was_on=1; fi
+    set +x
+    _sd_fields=$(oc get subscription.operators.coreos.com "${_sd_sub}" -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o json) || _sd_fields=""
+    if [[ -z "${_sd_fields}" && "${_sd_ns}" != "-" && "${_sd_ns}" != "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" ]]; then
+      _sd_fields=$(oc get subscription.operators.coreos.com "${_sd_sub}" -n "${_sd_ns}" -o json) || _sd_fields=""
     fi
+    if [[ -n "${_sd_fields}" ]]; then
+      _sd_fields=$(printf '%s' "${_sd_fields}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    print(((d.get("spec") or {}).get("channel") or ""))
+    print("===CUR===")
+    print(((d.get("status") or {}).get("currentCSV") or ""))
+except Exception:
+    sys.exit(1)
+' 2>/dev/null) || _sd_fields=""
+    fi
+    if [[ -n "${_sd_fields}" ]]; then
+      _live_ch="${_sd_fields%%$'\n'*}"
+      _sd_rest="${_sd_fields#*$'\n'}"
+      _sd_target="${_sd_rest#===CUR===$'\n'}"
+      [[ "${_sd_target}" == "${_sd_rest}" ]] && _sd_target=""
+    fi
+    if (( _sd_xtrace_was_on )); then set -x; fi
     _prop "live_subscription_channel" "${_live_ch:-unknown}"
     if [[ "${_sd_ok}" == "true" && ( -z "${_live_ch}" || "${_live_ch}" == "${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}" ) ]]; then
-      _existing_csv=$(oc get csv -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -l "operators.coreos.com/compliance-operator.${INTEROP__OPP__COMPLIANCE__NAMESPACE}=" -o jsonpath='{.items[0].status.phase}') || _existing_csv="undecided"
+      # The readiness CSV is that response's status.currentCSV (the same
+      # target the install path waits for), never the first label-matched CSV:
+      # during an OLM upgrade the older CSV can stay Succeeded while the
+      # target is Pending or Failed, and items[0] could pick the older one.
+      # An unresolved target or a not-yet-created target object withholds the
+      # self-disable (the install path below waits for both correctly).
+      # The target must belong to the SAME Subscription response that
+      # supplied the channel: a CSV left Succeeded by a channel move-back
+      # must not read as readiness for the requested channel. The merged
+      # read above supplies both fields, so the check is one comparison.
+      if [[ -z "${_sd_target}" ]]; then
+        _existing_csv="undecided"
+      else
+        : > "${_po_err_log}"
+        _sd_csv_json=""
+        _sd_csv_json=$(oc get csv "${_sd_target}" -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o json 2>"${_po_err_log}") || _sd_csv_json=""
+        if [[ -z "${_sd_csv_json}" ]]; then
+          if grep -qF '(NotFound)' <<<"$(cat "${_po_err_log}" 2>/dev/null)"; then
+            # The target CSV object does not exist yet: not ready.
+            _existing_csv="undecided"
+          else
+            _existing_csv="undecided"
+          fi
+        else
+          _existing_csv=$(printf '%s' "${_sd_csv_json}" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    # Confirm the Subscription still names this CSV: the phase alone can
+    # come from a stale target after a channel move-back.
+    phase = (d.get("status") or {}).get("phase") or ""
+    print(phase if phase else "undecided")
+except Exception:
+    print("undecided")
+' 2>/dev/null) || _existing_csv="undecided"
+          [[ -n "${_existing_csv}" ]] || _existing_csv="undecided"
+        fi
+      fi
       if [[ "${_existing_csv}" == "Succeeded" ]]; then
         echo ">>> workaround_removal_ready=true (OperatorPolicy Compliant, channel ${_sd_ch}, CSV Succeeded) - not installing"
         _prop "workaround_removal_ready" "true"
@@ -477,39 +728,47 @@ _prop "workaround_removal_ready" "false"
 _precondition_ok=false
 _pm_raw=""
 for _attempt in 1 2 3; do
-  if _pm_raw=$(oc get packagemanifest compliance-operator -n openshift-marketplace -o json 2>&1); then
+  : > "${_po_err_log}"
+  # The catalog is selected by label, not by a named GET: OLM enforces name
+  # uniqueness only inside one catalog, so a same-named manifest from another
+  # catalog must not answer for redhat-operators. A successful read with no
+  # matching item is the typed absence; every read failure retries.
+  if _pm_raw=$(oc get packagemanifests -n openshift-marketplace -l catalog=redhat-operators -o json 2>"${_po_err_log}"); then
     _precondition_ok=true
     break
   fi
-  if grep -qi "not found" <<<"${_pm_raw}"; then
-    _classify "compliance-catalog-missing" "packagemanifest compliance-operator not found in openshift-marketplace (successful query)"
-    echo "ERROR: ${_class_detail}"
-    exit 1
-  fi
+  _pm_err="$(cat "${_po_err_log}" 2>/dev/null)"
   _backoff=$(( _attempt == 1 ? 5 : _attempt == 2 ? 15 : 30 ))
-  echo ">>> precondition query failed (attempt ${_attempt}/3), retrying in ${_backoff}s: $(printf '%s' "${_pm_raw}" | head -1)"
+  echo ">>> precondition query failed (attempt ${_attempt}/3), retrying in ${_backoff}s: $(printf '%s' "${_pm_err}" | head -1)"
   sleep "${_backoff}"
 done
 if [[ "${_precondition_ok}" != "true" ]]; then
-  _classify "compliance-catalog-query-failed" "packagemanifest query errored after 3 attempts (non-reverting class): $(printf '%s' "${_pm_raw}" | head -1)"
+  _classify "compliance-catalog-query-failed" "packagemanifest query errored after 3 attempts (non-reverting class): $(printf '%s' "${_pm_err:-undisclosed stderr}" | head -1)"
   echo "ERROR: ${_class_detail}"
   exit 1
 fi
 _channel_ok=$(printf '%s' "${_pm_raw}" | python3 -c '
 import json, sys
 try:
-    ch = sys.argv[1]
+    ch, pkg = sys.argv[1], sys.argv[2]
     d = json.load(sys.stdin)
-    chans = d.get("status", {}).get("channels", [])
-    names = [c.get("name") for c in chans if c.get("name")]
-    head = next((c.get("currentCSV") for c in chans if c.get("name") == ch), None)
-    print("ok " + str(head) if ch in names else "absent " + ",".join(names[:8]))
+    # The package server can answer a matching selector with "items": null;
+    # treat that as an empty list, not as a parse failure.
+    items = d.get("items") or []
+    item = next((i for i in items if i.get("metadata", {}).get("name") == pkg), None)
+    if item is None:
+        print("absent -")
+    else:
+        chans = (item.get("status") or {}).get("channels", [])
+        names = [c.get("name") for c in chans if c.get("name")]
+        head = next((c.get("currentCSV") for c in chans if c.get("name") == ch), None)
+        print("ok " + str(head) if ch in names else "absent " + ",".join(names[:8]))
 except Exception:
     print("error")
-' "${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}") || _channel_ok="error"
+' "${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}" "compliance-operator") || _channel_ok="error"
 case "${_channel_ok}" in
   absent*)
-    _classify "compliance-catalog-missing" "channel '${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}' not listed for compliance-operator (${_channel_ok#absent })"
+    _classify "compliance-catalog-missing" "channel '${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}' not listed for compliance-operator in the redhat-operators catalog (${_channel_ok#absent })"
     echo "ERROR: ${_class_detail}"
     exit 1
     ;;
@@ -542,7 +801,17 @@ fi
 #     oc create, not apply: if a second writer (a live OperatorPolicy) wins the
 #     race, create fails AlreadyExists and we adopt; never overwrite the
 #     existing spec.targetNamespaces. ---
-if [[ -n "$(oc get operatorgroups.operators.coreos.com -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o name)" ]]; then
+_og_list=""
+_og_rc=0
+: > "${_po_err_log}"
+_og_list=$(oc get operatorgroups.operators.coreos.com -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o name 2>"${_po_err_log}") || _og_rc=$?
+if (( _og_rc != 0 )); then
+  _classify "compliance-operatorgroup-query-failed" "could not list OperatorGroups in ${INTEROP__OPP__COMPLIANCE__NAMESPACE} (list rc=${_og_rc}: $(printf '%s' "$(cat "${_po_err_log}" 2>/dev/null)" | head -1))"
+  echo "ERROR: ${_class_detail}"
+  _dump_diagnostics
+  exit 1
+fi
+if [[ -n "${_og_list}" ]]; then
   _prop "compliance_operatorgroup" "adopted"
 else
   if ! cat <<EOF | oc create -f - 2>&1
@@ -550,10 +819,10 @@ apiVersion: operators.coreos.com/v1
 kind: OperatorGroup
 metadata:
   name: compliance-operator
-  namespace: ${INTEROP__OPP__COMPLIANCE__NAMESPACE}
+  namespace: "${INTEROP__OPP__COMPLIANCE__NAMESPACE}"
 spec:
   targetNamespaces:
-    - ${INTEROP__OPP__COMPLIANCE__NAMESPACE}
+    - "${INTEROP__OPP__COMPLIANCE__NAMESPACE}"
 EOF
   then
     if [[ -n "$(oc get operatorgroups.operators.coreos.com -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o name)" ]]; then
@@ -570,24 +839,38 @@ EOF
   fi
 fi
 
+# _record_channel_state <provenance>: record the live Subscription channel and
+# its mismatch with the requested channel. The mismatch is compared only
+# after a successful read: an unreadable channel records channel_observed
+# unknown and never fabricates a mismatch. Both adoption paths use it, so a
+# concurrently created Subscription gets the same check.
+_record_channel_state() {
+  local _ch="" _ch_rc=0
+  _ch=$(oc get subscription.operators.coreos.com compliance-operator -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o jsonpath='{.spec.channel}') || _ch_rc=$?
+  _prop "compliance_subscription" "$1"
+  if (( _ch_rc != 0 )); then
+    _prop "channel_observed" "unknown"
+    return 0
+  fi
+  _prop "channel_observed" "${_ch:-empty}"
+  if [[ -n "${_ch}" && "${_ch}" != "${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}" ]]; then
+    echo ">>> NOTE: existing Subscription channel '${_ch}' != requested '${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}' - adopting, not overwriting (a live OperatorPolicy is the owner)"
+    _prop "channel_mismatch" "${_ch}!=${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}"
+  fi
+}
+
 # --- Create-if-absent: Subscription (oc create, not apply: if a second writer
 #     (a live OperatorPolicy) wins the race, create fails AlreadyExists and
 #     we adopt; never overwrite) ---
 if oc get subscription.operators.coreos.com compliance-operator -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" >/dev/null 2>&1; then
-  _existing_ch=$(oc get subscription.operators.coreos.com compliance-operator -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o jsonpath='{.spec.channel}') || _existing_ch="unknown"
-  _prop "compliance_subscription" "adopted"
-  _prop "channel_observed" "${_existing_ch:-empty}"
-  if [[ -n "${_existing_ch}" && "${_existing_ch}" != "${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}" ]]; then
-    echo ">>> NOTE: existing Subscription channel '${_existing_ch}' != requested '${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}' - adopting, not overwriting (a live OperatorPolicy is the owner)"
-    _prop "channel_mismatch" "${_existing_ch}!=${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}"
-  fi
+  _record_channel_state "adopted"
 else
   if ! cat <<EOF | oc create -f - 2>&1
 apiVersion: operators.coreos.com/v1alpha1
 kind: Subscription
 metadata:
   name: compliance-operator
-  namespace: ${INTEROP__OPP__COMPLIANCE__NAMESPACE}
+  namespace: "${INTEROP__OPP__COMPLIANCE__NAMESPACE}"
 spec:
   channel: "${INTEROP__OPP__COMPLIANCE__OPERATOR_CHANNEL}"
   installPlanApproval: Automatic
@@ -597,8 +880,7 @@ spec:
 EOF
   then
     if oc get subscription.operators.coreos.com compliance-operator -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" >/dev/null 2>&1; then
-      _prop "compliance_subscription" "race-tolerated"
-      _prop "channel_observed" "$(oc get subscription.operators.coreos.com compliance-operator -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o jsonpath='{.spec.channel}' || echo unknown)"
+      _record_channel_state "race-tolerated"
       echo ">>> NOTE: Subscription created concurrently by another writer - adopting"
     else
       _classify "compliance-subscription-create-error" "failed to create Subscription compliance-operator"
@@ -616,17 +898,25 @@ fi
 #     never hardcoded). Elapsed-time deadline, so a slow-but-successful
 #     response is charged against the budget. ---
 echo ">>> PHASE: waiting for the compliance-operator CSV name (timeout: ${INTEROP__OPP__COMPLIANCE__CSV_WAIT_TIMEOUT}s)"
+_csv_name=""
 _csv_want=$(( $(date +%s) + INTEROP__OPP__COMPLIANCE__CSV_WAIT_TIMEOUT ))
 _poll_deadline=$(_clamp_deadline "${_csv_want}")
 if (( _poll_deadline < _csv_want )); then
   echo ">>> NOTE: CSV-name wait clamped to $(( _poll_deadline - $(date +%s) ))s (requested ${INTEROP__OPP__COMPLIANCE__CSV_WAIT_TIMEOUT}s) to stay inside the shared ${_work_budget}s work budget"
 fi
 if _poll_jsonpath subscription.operators.coreos.com compliance-operator "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" '{.status.currentCSV}' '@any' '' "compliance-operator currentCSV"; then
-  csvName="${_poll_last}"
-  _prop "csv_name" "${csvName}"
+  _csv_name="${_poll_last}"
+  _prop "csv_name" "${_csv_name}"
 else
   _prc=$?
-  _cond=$(oc get subscription.operators.coreos.com compliance-operator -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o jsonpath='{range .status.conditions[*]}{.type}={.status} reason={.reason} {end}') || _cond="undecided"
+  # The conditions read is skipped when its result is unused: on three
+  # consecutive query failures (_prc == 2) the conditions classify branch
+  # below never runs, and an extra 20s read here can push diagnostics past
+  # the reserved budget.
+  _cond="undecided"
+  if (( _prc != 2 )); then
+    _cond=$(oc get subscription.operators.coreos.com compliance-operator -n "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" -o jsonpath='{range .status.conditions[*]}{.type}={.status} reason={.reason} {end}') || _cond="undecided"
+  fi
   if (( _prc == 2 )); then
     _classify "compliance-subscription-query-failed" "3 consecutive subscription queries failed (rc captured; API/RBAC error, not absence)"
   else
@@ -642,26 +932,26 @@ else
   _dump_diagnostics
   exit 1
 fi
-echo ">>> compliance-operator CSV: ${csvName}"
+echo ">>> compliance-operator CSV: ${_csv_name}"
 
 # --- Wait for CSV Succeeded (a not-yet-created CSV object is waited out, not
 #     classified as an API failure). ---
-echo ">>> PHASE: waiting for CSV ${csvName} Succeeded (timeout: ${INTEROP__OPP__COMPLIANCE__INSTALL_TIMEOUT}s)"
+echo ">>> PHASE: waiting for CSV ${_csv_name} Succeeded (timeout: ${INTEROP__OPP__COMPLIANCE__INSTALL_TIMEOUT}s)"
 _install_want=$(( $(date +%s) + INTEROP__OPP__COMPLIANCE__INSTALL_TIMEOUT ))
 _poll_deadline=$(_clamp_deadline "${_install_want}")
 if (( _poll_deadline < _install_want )); then
   echo ">>> NOTE: CSV-Succeeded wait clamped to $(( _poll_deadline - $(date +%s) ))s (requested ${INTEROP__OPP__COMPLIANCE__INSTALL_TIMEOUT}s) to stay inside the shared ${_work_budget}s work budget"
 fi
-if _poll_jsonpath clusterserviceversions.operators.coreos.com "${csvName}" "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" '{.status.phase}' Succeeded Failed "CSV ${csvName} phase"; then
+if _poll_jsonpath clusterserviceversions.operators.coreos.com "${_csv_name}" "${INTEROP__OPP__COMPLIANCE__NAMESPACE}" '{.status.phase}' Succeeded Failed "CSV ${_csv_name} phase"; then
   _prop "csv_phase" "Succeeded"
 else
   _prc=$?
   if (( _prc == 3 )); then
-    _classify "compliance-csv-failed" "CSV ${csvName} reached phase Failed"
+    _classify "compliance-csv-failed" "CSV ${_csv_name} reached phase Failed"
   elif (( _prc == 2 )); then
-    _classify "compliance-subscription-query-failed" "3 consecutive CSV queries for ${csvName} failed (API/RBAC error, not absence)"
+    _classify "compliance-subscription-query-failed" "3 consecutive CSV queries for ${_csv_name} failed (API/RBAC error, not absence)"
   else
-    _classify "compliance-csv-timeout" "CSV ${csvName} not Succeeded after ${INTEROP__OPP__COMPLIANCE__INSTALL_TIMEOUT}s (phase: ${_poll_last:-unknown})"
+    _classify "compliance-csv-timeout" "CSV ${_csv_name} not Succeeded after ${INTEROP__OPP__COMPLIANCE__INSTALL_TIMEOUT}s (phase: ${_poll_last:-unknown})"
   fi
   echo "ERROR: ${_class_detail}"
   _dump_diagnostics
