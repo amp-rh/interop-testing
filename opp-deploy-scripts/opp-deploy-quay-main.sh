@@ -510,7 +510,7 @@ _dump_diagnostics() {
     fi
     echo ">>> DIAG: pod ${_d_pod} (phase ${_d_phase}, ready ${_d_ready:-unknown}) describe:"
     echo ">>> DIAG: pod ${_d_pod} effective requests (sum over containers):"
-    oc get pod "${_d_pod}" -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{.spec.initContainers[*].resources.requests}{"\n"}{.spec.containers[*].resources.requests}{"\n"}' 2>&1 | tr ' ' '\n' | grep -E 'cpu|memory' | tr '\n' ' '; echo
+    oc get pod "${_d_pod}" -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{.spec.initContainers[*].resources.requests}{"\n"}{.spec.containers[*].resources.requests}{"\n"}' 2>&1 | tr ' ' '\n' | grep -E 'cpu|memory' | tr '\n' ' ' || true; echo
     oc describe pod "${_d_pod}" -n "${INTEROP__OPP__QUAY__NAMESPACE}" 2>&1 | head -120 || true
     _d_cns=$(oc get pod "${_d_pod}" -n "${INTEROP__OPP__QUAY__NAMESPACE}" -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}' 2>/dev/null) || _d_cns=""
     for _d_cn in ${_d_cns}; do

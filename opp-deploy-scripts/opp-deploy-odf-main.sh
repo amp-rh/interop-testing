@@ -848,7 +848,7 @@ EOF
   then
     : > "${_po_err_log}"
     _og_recovery_out=""
-    if [[ -n "${_og_recovery_out}" ]] && _og_recovery_out=$(oc get operatorgroups.operators.coreos.com -n "${INTEROP__OPP__ODF__NAMESPACE}" -o name 2>"${_po_err_log}"); then
+    if _og_recovery_out=$(oc get operatorgroups.operators.coreos.com -n "${INTEROP__OPP__ODF__NAMESPACE}" -o name 2>"${_po_err_log}") && [[ -n "${_og_recovery_out}" ]]; then
       _prop "odf_operatorgroup" "race-tolerated"
       echo ">>> NOTE: OperatorGroup created concurrently by another writer - adopting"
     elif ! grep -qF '(NotFound)' <<<"$(cat "${_po_err_log}" 2>/dev/null)"; then
@@ -1779,6 +1779,9 @@ else
         # pass decides. Accept only when that pass verified every store Ready
         # (the _def_ok guard on entry to this block) AND the live placement
         # still matches it; a PV placement routes to PV confirmation.
+        if (( $(date +%s) >= _def_deadline )); then
+          break
+        fi
         if _bc_last=$(_read_bucketclass_stores) && [[ "${_bc_last}" == "${_def_last_ok}" ]]; then
           if grep -qx 'noobaa-pv-backing-store' <<<"${_bc_last}"; then
             _def_switched_pv=1
@@ -2021,6 +2024,11 @@ except Exception:
         # still matches the version whose stores were just revalidated. A
         # changed placement re-enters the loop; PV membership routes to PV
         # confirmation. Terminal for this attempt either way.
+        if (( $(date +%s) >= _pt_deadline )); then
+          echo ">>> NOTE: deadline reached before the recovery placement re-read (attempt ${_bc_attempt}/3)"
+          sleep 5
+          continue
+        fi
         if _bc_live=$(_read_bucketclass_stores); then
           if [[ "${_bc_live}" == "${_bc_stores}" ]]; then
             _bc_patch_ok=1
@@ -2345,6 +2353,13 @@ except Exception:
           exit 1
         fi
         # Bracket: the confirmed instance must still be the live, Ready one.
+        # No new GET once the confirmation window is spent.
+        if (( $(date +%s) >= _bs_confirm_deadline )); then
+          _classify "odf-backingstore-query-failed" "the BackingStore confirmation window closed before the bracket store re-check"
+          echo "ERROR: ${_class_detail}"
+          _dump_diagnostics
+          exit 1
+        fi
         : > "${_po_err_log}"
         if _bs_pair2=$(oc get backingstores.noobaa.io noobaa-pv-backing-store -n "${INTEROP__OPP__ODF__NAMESPACE}" -o json 2>"${_po_err_log}"); then
           _bs_chk=$(printf '%s' "${_bs_pair2}" | python3 -c '
